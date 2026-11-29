@@ -550,9 +550,16 @@ async def create_consent_challenge(
             raise ConflictError("Deal has already been funded on-chain.")
 
         effective_deal_id = deal.id
-        chain_id = deal.chain_id or settings.chain_id
+        if deal.chain_id is None:
+            raise ValueError(f"Persisted V3 deal '{deal.id}' is missing chain_id.")
+        chain_id = deal.chain_id
+
+        if not deal.contract_address or not Web3.is_address(deal.contract_address):
+            raise ValueError(f"Persisted V3 deal '{deal.id}' is missing or has invalid contract_address.")
+        v3_addr = Web3.to_checksum_address(deal.contract_address)
+
+        # Authorize token funding eligibility on the authoritative deal chain
         meta = registry.ensure_verified_for_funding(chain_id, currency)
-        v3_addr = registry.get_v3_contract_address(chain_id)
         fee_bps = int(deal.fee_bps if deal.fee_bps is not None else getattr(settings, "platform_fee_bps", 250))
         raw_treasury = deal.treasury_address or getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
         treasury_addr = Web3.to_checksum_address(raw_treasury)
@@ -600,7 +607,7 @@ async def create_consent_challenge(
         party_role=party_role,
         wallet_address=user_wallet,
         agreement_hash=authoritative_hash,
-        chain_id=settings.chain_id,
+        chain_id=chain_id,
         nonce=nonce,
         deadline=deadline_ts,
     )
@@ -755,8 +762,22 @@ async def verify_and_record_consent(
     )
     is_v3 = (contract_version == "v3")
 
+    if is_v3:
+        if deal is None:
+            raise ValueError("V3 consent verification requires an associated persisted deal.")
+        if deal.chain_id is None:
+            raise ValueError(f"Persisted V3 deal '{deal.id}' is missing chain_id.")
+        if not deal.contract_address or not Web3.is_address(deal.contract_address):
+            raise ValueError(f"Persisted V3 deal '{deal.id}' is missing or has invalid contract_address.")
+        expected_chain_id = deal.chain_id
+        v3_addr = Web3.to_checksum_address(deal.contract_address)
+        chain_id = deal.chain_id
+    else:
+        expected_chain_id = (offer.chain_id if offer and offer.chain_id else settings.chain_id)
+        chain_id = challenge.chain_id or expected_chain_id
+        v3_addr = None
+
     registry = get_token_registry()
-    chain_id = challenge.chain_id or (deal.chain_id if deal else settings.chain_id)
     meta = registry.get_token(chain_id, currency)
 
     buyer = await db.get(User, offer.requirement.buyer_id)
@@ -767,9 +788,6 @@ async def verify_and_record_consent(
         raise ValueError("Both buyer and seller must have verified wallet addresses linked.")
 
     if is_v3:
-        if deal is None:
-            raise ValueError("V3 consent verification requires an associated persisted deal.")
-        v3_addr = registry.get_v3_contract_address(chain_id)
         fee_bps = int(deal.fee_bps if deal.fee_bps is not None else getattr(settings, "platform_fee_bps", 250))
         raw_treasury = deal.treasury_address or getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
         treasury_addr = Web3.to_checksum_address(raw_treasury)
@@ -804,8 +822,10 @@ async def verify_and_record_consent(
         )
 
     # 6. Verify chain ID
-    if challenge.chain_id != settings.chain_id:
-        raise ValueError(f"Chain ID mismatch. Challenge was issued for chain {challenge.chain_id}.")
+    if challenge.chain_id != expected_chain_id:
+        raise ValueError(
+            f"Chain ID mismatch. Challenge was issued for chain {challenge.chain_id}, but expected chain {expected_chain_id}."
+        )
 
     # 7. Reconstruct EIP-712 structured data and recover signer
     if is_v3:
@@ -980,6 +1000,9 @@ async def check_both_parties_consented(
     if buyer_consent.deal_id or seller_consent.deal_id:
         if buyer_consent.deal_id != seller_consent.deal_id:
             return False
+    if buyer_consent.chain_id and seller_consent.chain_id:
+        if buyer_consent.chain_id != seller_consent.chain_id:
+            return False
     if buyer_consent.agreement_version != seller_consent.agreement_version:
         return False
     if buyer_consent.token_address and seller_consent.token_address:
@@ -994,18 +1017,21 @@ async def check_both_parties_consented(
 
 async def get_contract_funding_payload(
     db: AsyncSession,
-    arg1: Any,
-    arg2: Any,
+    arg1: Any = None,
+    arg2: Any = None,
     deal_id: Optional[uuid.UUID] = None,
+    caller: Optional[User] = None,
 ) -> ContractFundingPayloadResponse:
     """
     Construct a validated, contract-ready dual-consent funding payload for CipherTradeEscrowV2/V3.
     """
-    if isinstance(arg1, User):
+    if caller is not None:
+        target_deal_id = deal_id if deal_id is not None else (arg1 if isinstance(arg1, uuid.UUID) else None)
+    elif isinstance(arg1, User):
         caller = arg1
         target_deal_id = deal_id if deal_id is not None else (arg2 if isinstance(arg2, uuid.UUID) else None)
     else:
-        target_deal_id = arg1
+        target_deal_id = arg1 if arg1 is not None else deal_id
         caller = arg2
 
     settings = get_settings()
@@ -1033,15 +1059,20 @@ async def get_contract_funding_payload(
         is_v3 = True
 
     registry = get_token_registry()
-    chain_id = deal.chain_id or settings.chain_id
-    meta = registry.get_token(chain_id, deal.token_symbol)
-
     if is_v3:
+        if deal.chain_id is None:
+            raise ValueError(f"Persisted V3 deal '{deal.id}' is missing chain_id.")
+        chain_id = deal.chain_id
+        if not deal.contract_address or not Web3.is_address(deal.contract_address):
+            raise ValueError(f"Persisted V3 deal '{deal.id}' is missing or has invalid contract_address.")
+        v3_address = Web3.to_checksum_address(deal.contract_address)
+        target_contract_address = v3_address
+
         # Part B: Authorize funding eligibility before issuing funding payload
         meta = registry.ensure_verified_for_funding(chain_id, deal.token_symbol)
-        v3_address = registry.get_v3_contract_address(chain_id)
-        target_contract_address = v3_address
     else:
+        chain_id = deal.chain_id or settings.chain_id
+        meta = registry.get_token(chain_id, deal.token_symbol)
         v2_address = get_configured_v2_address(required=True)
         assert v2_address is not None
         target_contract_address = v2_address
@@ -1170,10 +1201,10 @@ async def get_contract_funding_payload(
         raise ValueError("Seller consent has been superseded by a newer consent challenge.")
 
     # 11. Check chain ID
-    if buyer_consent.chain_id != settings.chain_id:
-        raise ValueError(f"Buyer consent was issued for chain {buyer_consent.chain_id}, expected {settings.chain_id}.")
-    if seller_consent.chain_id != settings.chain_id:
-        raise ValueError(f"Seller consent was issued for chain {seller_consent.chain_id}, expected {settings.chain_id}.")
+    if buyer_consent.chain_id != chain_id:
+        raise ValueError(f"Buyer consent was issued for chain {buyer_consent.chain_id}, expected {chain_id}.")
+    if seller_consent.chain_id != chain_id:
+        raise ValueError(f"Seller consent was issued for chain {seller_consent.chain_id}, expected {chain_id}.")
 
     # 12. Cryptographic signature verification
     amount_base_units = int(deal.amount_base_units) if deal.amount_base_units else int(to_base_units(deal.amount_eth, meta.decimals))

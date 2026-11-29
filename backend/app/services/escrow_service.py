@@ -104,6 +104,114 @@ def resolve_contract_version(
     return "v1"
 
 
+def _is_offer_id_uniqueness_collision(exc: IntegrityError, dialect_name: str) -> bool:
+    """
+    Determine whether an IntegrityError was demonstrably caused by a uniqueness
+    constraint violation on EscrowDeal.offer_id. Fails closed on any unknown driver,
+    missing metadata, or unrelated constraint violations.
+    """
+    orig = getattr(exc, "orig", None)
+    if orig is None:
+        return False
+
+    if dialect_name == "sqlite":
+        # Check SQLite driver error code/name if available
+        errorname = getattr(orig, "sqlite_errorname", None)
+        errorcode = getattr(orig, "sqlite_errorcode", None)
+        if errorname is not None and errorname != "SQLITE_CONSTRAINT_UNIQUE":
+            return False
+        if errorcode is not None and errorcode not in (19, 2067):
+            return False
+
+        # SQLite error message format: "UNIQUE constraint failed: escrow_deals.offer_id"
+        msg = str(orig).lower()
+        if "unique constraint failed:" in msg:
+            target = msg.split("unique constraint failed:")[-1].strip()
+            cols = [c.strip() for c in target.split(",")]
+            if len(cols) == 1 and (cols[0] == "escrow_deals.offer_id" or cols[0].endswith(".offer_id")):
+                return True
+        return False
+
+    elif dialect_name in ("postgresql", "asyncpg"):
+        # For PostgreSQL (asyncpg or psycopg2/psycopg):
+        # 1. SQLSTATE / pgcode must be present and strictly equal to '23505' (unique_violation)
+        pgcode = (
+            getattr(orig, "pgcode", None)
+            or getattr(orig, "sqlstate", None)
+            or getattr(getattr(orig, "diag", None), "sqlstate", None)
+        )
+        if pgcode is None or str(pgcode) != "23505":
+            return False
+
+        # 2. Structured constraint_name must be present from driver diagnostics
+        diag = getattr(orig, "diag", None)
+        constraint_name = (
+            getattr(diag, "constraint_name", None)
+            or getattr(orig, "constraint_name", None)
+        )
+        if not constraint_name or not isinstance(constraint_name, str):
+            return False
+
+        # 3. Strict equality match against the exact verified EscrowDeal.offer_id constraint names
+        cn = constraint_name.strip().lower()
+        if cn in ("escrow_deals_offer_id_key", "uq_escrow_deals_offer_id"):
+            return True
+
+        return False
+
+    # Fail closed on any other / unknown dialect
+    return False
+
+
+def _validate_existing_draft_deal(
+    existing_deal: EscrowDeal,
+    expected_offer_id: uuid.UUID,
+    expected_buyer_id: uuid.UUID,
+    expected_seller_id: uuid.UUID,
+    expected_currency: str,
+    expected_contract_version: str,
+    expected_chain_id: Optional[int],
+    expected_amount_base_units: Optional[str],
+    expected_token_address: Optional[str],
+) -> None:
+    """
+    Validate that an existing draft deal strictly matches the expected commercial
+    and cryptographic parameters for an offer, failing closed on conflicting records.
+    """
+    if existing_deal.offer_id != expected_offer_id:
+        raise ValueError(
+            f"Conflicting draft deal: offer mismatch ({existing_deal.offer_id} != {expected_offer_id})."
+        )
+    if existing_deal.buyer_id != expected_buyer_id:
+        raise ValueError(
+            f"Conflicting draft deal: buyer mismatch ({existing_deal.buyer_id} != {expected_buyer_id})."
+        )
+    if existing_deal.seller_id != expected_seller_id:
+        raise ValueError(
+            f"Conflicting draft deal: seller mismatch ({existing_deal.seller_id} != {expected_seller_id})."
+        )
+    if existing_deal.token_symbol != expected_currency:
+        raise ValueError(
+            f"Conflicting draft deal: currency mismatch ({existing_deal.token_symbol} != {expected_currency})."
+        )
+    if existing_deal.contract_version != expected_contract_version:
+        raise ValueError(
+            f"Conflicting draft deal: contract version mismatch ({existing_deal.contract_version} != {expected_contract_version})."
+        )
+    if expected_chain_id is not None and existing_deal.chain_id != expected_chain_id:
+        raise ValueError(
+            f"Conflicting draft deal: chain ID mismatch ({existing_deal.chain_id} != {expected_chain_id})."
+        )
+    if expected_amount_base_units is not None and existing_deal.amount_base_units:
+        if str(existing_deal.amount_base_units) != str(expected_amount_base_units):
+            raise ValueError(
+                f"Conflicting draft deal: amount mismatch ({existing_deal.amount_base_units} != {expected_amount_base_units})."
+            )
+    if expected_token_address is not None and existing_deal.token_address:
+        if Web3.to_checksum_address(existing_deal.token_address) != Web3.to_checksum_address(expected_token_address):
+            raise ValueError("Conflicting draft deal: token address mismatch.")
+
+
 async def get_or_create_draft_deal(
     db: AsyncSession,
     offer_id: uuid.UUID,
@@ -146,12 +254,6 @@ async def get_or_create_draft_deal(
         if requesting_user.id != buyer.id and requesting_user.id != seller.id:
             raise PermissionError("Access denied: You are neither the buyer nor the seller of this offer.")
 
-    # Idempotency: return existing deal if one has already been created for this offer
-    stmt_existing = select(EscrowDeal).where(EscrowDeal.offer_id == offer.id)
-    existing_deal = (await db.execute(stmt_existing)).scalar_one_or_none()
-    if existing_deal is not None:
-        return existing_deal
-
     settings = get_settings()
     currency = (offer.currency or getattr(offer, "token_symbol", None) or "ETH").strip().upper()
     chain_id = getattr(offer, "chain_id", None) or settings.chain_id
@@ -166,7 +268,10 @@ async def get_or_create_draft_deal(
     registry = get_token_registry()
     if is_v3:
         meta = registry.ensure_verified_for_funding(chain_id, currency)
-        v3_contract_address = registry.get_v3_contract_address(chain_id)
+        raw_v3_contract_address = registry.get_v3_contract_address(chain_id)
+        if not raw_v3_contract_address or not Web3.is_address(raw_v3_contract_address):
+            raise ValueError(f"Invalid or missing V3 contract address for chain {chain_id}")
+        v3_contract_address = Web3.to_checksum_address(raw_v3_contract_address)
         fee_bps = int(getattr(settings, "platform_fee_bps", 250))
         raw_treasury = getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
         treasury_address = Web3.to_checksum_address(raw_treasury)
@@ -192,6 +297,24 @@ async def get_or_create_draft_deal(
         authoritative_amount = float(from_base_units(authoritative_base_units, decimals))
 
     authoritative_deadline = int(offer.delivery_deadline)
+    expected_currency = meta.symbol if meta else currency
+
+    # Idempotency: return existing deal if one has already been created for this offer
+    stmt_existing = select(EscrowDeal).where(EscrowDeal.offer_id == offer.id)
+    existing_deal = (await db.execute(stmt_existing)).scalar_one_or_none()
+    if existing_deal is not None:
+        _validate_existing_draft_deal(
+            existing_deal=existing_deal,
+            expected_offer_id=offer.id,
+            expected_buyer_id=buyer.id,
+            expected_seller_id=seller.id,
+            expected_currency=expected_currency,
+            expected_contract_version=contract_version,
+            expected_chain_id=chain_id,
+            expected_amount_base_units=authoritative_base_units,
+            expected_token_address=token_address,
+        )
+        return existing_deal
 
     if is_v3:
         buyer_wallet = Web3.to_checksum_address(buyer.wallet_address) if buyer and buyer.wallet_address else None
@@ -252,17 +375,49 @@ async def get_or_create_draft_deal(
             on_chain_state=None,
         )
 
-    db.add(deal)
     try:
-        await db.commit()
-        await db.refresh(deal)
+        # SQLite / aiosqlite DBAPI does not emit BEGIN to SQLite on SELECT statements,
+        # which causes RELEASE SAVEPOINT to autocommit to the database.
+        # Ensure SQLite has emitted an explicit BEGIN so the outer transaction remains open.
+        conn = await db.connection()
+        dialect_name = conn.dialect.name
+        if dialect_name == "sqlite":
+            try:
+                from sqlalchemy import text
+                from sqlalchemy.exc import OperationalError
+                await db.execute(text("BEGIN"))
+            except OperationalError as err:
+                if "cannot start a transaction within a transaction" not in str(err).lower():
+                    raise
+
+        async with db.begin_nested():
+            db.add(deal)
+            await db.flush()
         return deal
-    except IntegrityError:
-        await db.rollback()
-        # Concurrent creation race: fetch existing persisted record
+    except IntegrityError as exc:
+        conn = await db.connection()
+        dialect_name = conn.dialect.name
+        if not _is_offer_id_uniqueness_collision(exc, dialect_name):
+            raise
+
+        # Savepoint rolled back automatically by begin_nested(); caller's outer transaction intact.
+        # Confirmed offer_id uniqueness collision: fetch existing persisted record and validate
         stmt_winner = select(EscrowDeal).where(EscrowDeal.offer_id == offer.id)
-        deal = (await db.execute(stmt_winner)).scalar_one()
-        return deal
+        existing_deal = (await db.execute(stmt_winner)).scalar_one_or_none()
+        if existing_deal is None:
+            raise
+        _validate_existing_draft_deal(
+            existing_deal=existing_deal,
+            expected_offer_id=offer.id,
+            expected_buyer_id=buyer.id,
+            expected_seller_id=seller.id,
+            expected_currency=expected_currency,
+            expected_contract_version=contract_version,
+            expected_chain_id=chain_id,
+            expected_amount_base_units=authoritative_base_units,
+            expected_token_address=token_address,
+        )
+        return existing_deal
 
 
 async def create_escrow_deal_record(
