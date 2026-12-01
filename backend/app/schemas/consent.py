@@ -207,3 +207,143 @@ class ContractFundingPayloadResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+
+# ---------------------------------------------------------------------------
+# Phase 6.2.2.3.7: V3 Pre-Funding Agreement Amendment & Deadline Extension Schemas
+# ---------------------------------------------------------------------------
+
+class ProposeAmendmentRequest(BaseModel):
+    """
+    Request payload to propose a new pre-funding agreement amendment (v2..vN).
+    Token address, currency, and decimals are immutable across amendments.
+    """
+    token_address: Optional[str] = Field(None, description="Immutable; rejected if attempting to change")
+    currency: Optional[str] = Field(None, description="Immutable; rejected if attempting to change")
+    token_decimals: Optional[int] = Field(None, description="Immutable; rejected if attempting to change")
+    amount: Optional[str] = Field(None, description="Optional new amount in token decimal representation")
+    amount_base_units: Optional[str] = Field(None, description="Optional new amount in exact integer base units")
+    delivery_deadline: Optional[int] = Field(None, description="Optional new delivery deadline timestamp")
+
+
+class AgreementAmendmentRead(BaseModel):
+    """
+    Representation of an agreement amendment record.
+    """
+    id: uuid.UUID
+    deal_id: uuid.UUID
+    agreement_version: int
+    previous_agreement_hash: str
+    agreement_hash: str
+    token_address: str
+    token_symbol: str
+    token_decimals: int
+    amount_base_units: str
+    amount_eth: float
+    fee_bps: int
+    treasury_address: str
+    delivery_deadline: int
+    chain_id: int
+    contract_address: str
+    contract_version: str
+    status: str
+    registration_tx_hash: Optional[str] = None
+    registered_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ContractRegistrationPayloadResponse(BaseModel):
+    """
+    Payload for on-chain registerAgreementAmendment or registerInitialAgreement.
+    """
+    deal_id: uuid.UUID
+    agreement: CommercialAgreementV3Payload
+    buyerConsent: PartyConsentProofPayload
+    sellerConsent: PartyConsentProofPayload
+    contract_address: str
+    chain_id: int
+
+    model_config = {"from_attributes": True}
+
+
+class ProposeDeadlineExtensionRequest(BaseModel):
+    """
+    Request to propose or initiate a post-funding delivery deadline extension.
+    """
+    new_deadline: int = Field(..., description="Proposed new Unix timestamp delivery deadline (> current)")
+
+
+class DeadlineExtensionChallengeResponse(BaseModel):
+    """
+    EIP-712 challenge response specifically for DeadlineExtension typed data.
+    """
+    domain: dict[str, Any]
+    types: dict[str, list[dict[str, str]]]
+    primary_type: str = "DeadlineExtension"
+    message: dict[str, Any]
+    nonce: str
+    deadline: int
+
+    @property
+    def typed_data(self) -> dict[str, Any]:
+        return {
+            "types": self.types,
+            "primaryType": self.primary_type,
+            "domain": self.domain,
+            "message": self.message,
+        }
+
+    model_config = {"from_attributes": True}
+
+
+class ContractDeadlineExtensionPayloadResponse(BaseModel):
+    """
+    Contract-ready payload for calling CipherTradeEscrowV3.extendDeliveryDeadline.
+    """
+    deal_id: uuid.UUID
+    chain_deal_id: int
+    new_deadline: int
+    buyerProof: PartyConsentProofPayload
+    sellerProof: PartyConsentProofPayload
+    contract_address: str
+    chain_id: int
+
+    model_config = {"from_attributes": True}
+
+
+class DeadlineExtensionRead(BaseModel):
+    """
+    Historical record of an executed deadline extension.
+    """
+    id: uuid.UUID
+    deal_id: uuid.UUID
+    chain_deal_id: int
+    deal_uuid_hash: str
+    agreement_hash: str
+    old_deadline: int
+    new_deadline: int
+    chain_id: int
+    contract_address: str
+    status: str
+    extension_tx_hash: Optional[str] = None
+    executed_at: datetime
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AgreementLifecycleHistoryResponse(BaseModel):
+    """
+    Full immutable audit history of amendments and deadline extensions for a deal.
+    """
+    deal_id: uuid.UUID
+    current_version: int
+    current_agreement_hash: str
+    original_funding_agreement_hash: Optional[str] = None
+    current_deadline: int
+    amendments: list[AgreementAmendmentRead] = []
+    deadline_extensions: list[DeadlineExtensionRead] = []
+
+    model_config = {"from_attributes": True}

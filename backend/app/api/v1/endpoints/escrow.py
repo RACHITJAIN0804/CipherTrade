@@ -24,11 +24,20 @@ from app.schemas.escrow import (
     VerifyFundingRequest,
 )
 from app.schemas.consent import (
+    AgreementAmendmentRead,
+    AgreementLifecycleHistoryResponse,
     ConsentChallengeResponse,
     ConsentStatusResponse,
     ConsentVerifyRequest,
     ConsentVerifyResponse,
+    ContractDeadlineExtensionPayloadResponse,
     ContractFundingPayloadResponse,
+    ContractRegistrationPayloadResponse,
+    DeadlineExtensionChallengeResponse,
+    DeadlineExtensionRead,
+    PartyConsentProofPayload,
+    ProposeAmendmentRequest,
+    ProposeDeadlineExtensionRequest,
 )
 from app.services.auth_deps import get_current_user
 from app.services import agreement_service, consent_service, escrow_service, offer_service
@@ -611,6 +620,323 @@ async def get_contract_funding_payload(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except consent_service.ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 6.2.2.3.7: Pre-Funding Agreement Amendment & Deadline Extension Endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+@router.post(
+    "/deals/{deal_id}/amendments/propose",
+    response_model=AgreementAmendmentRead,
+    status_code=status.HTTP_201_CREATED,
+    summary="Propose a pre-funding agreement amendment (v2..vN)",
+)
+async def propose_amendment(
+    deal_id: uuid.UUID,
+    data: ProposeAmendmentRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgreementAmendmentRead:
+    try:
+        amendment = await consent_service.propose_or_create_amendment(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            token_address=data.token_address,
+            currency=data.currency,
+            token_decimals=data.token_decimals,
+            amount=data.amount,
+            amount_base_units=data.amount_base_units,
+            delivery_deadline=data.delivery_deadline,
+        )
+        await db.commit()
+        await db.refresh(amendment)
+        return AgreementAmendmentRead.model_validate(amendment)
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post(
+    "/deals/{deal_id}/amendments/{version}/challenge",
+    response_model=ConsentChallengeResponse,
+    summary="Request EIP-712 challenge for a proposed agreement amendment",
+)
+async def request_amendment_challenge(
+    deal_id: uuid.UUID,
+    version: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ConsentChallengeResponse:
+    try:
+        return await consent_service.create_amendment_consent_challenge(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            agreement_version=version,
+        )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post(
+    "/deals/{deal_id}/amendments/{version}/verify",
+    response_model=ConsentVerifyResponse,
+    summary="Submit signed EIP-712 challenge for an agreement amendment",
+)
+async def verify_amendment_consent(
+    deal_id: uuid.UUID,
+    version: int,
+    data: ConsentVerifyRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ConsentVerifyResponse:
+    try:
+        return await consent_service.verify_and_record_amendment_consent(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            agreement_version=version,
+            nonce=data.nonce,
+            signature=data.signature,
+        )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get(
+    "/deals/{deal_id}/amendments/{version}/contract-payload",
+    response_model=ContractRegistrationPayloadResponse,
+    summary="Get verified contract-ready payload for registerAgreementAmendment",
+)
+async def get_amendment_registration_payload(
+    deal_id: uuid.UUID,
+    version: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ContractRegistrationPayloadResponse:
+    try:
+        return await consent_service.get_amendment_registration_payload(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            agreement_version=version,
+        )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post(
+    "/deals/{deal_id}/amendments/{version}/confirm",
+    response_model=AgreementAmendmentRead,
+    summary="Confirm on-chain registration of agreement amendment",
+)
+async def confirm_amendment_registration(
+    deal_id: uuid.UUID,
+    version: int,
+    tx_hash: str = Query(..., description="On-chain registration transaction hash"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgreementAmendmentRead:
+    try:
+        amendment = await consent_service.confirm_amendment_registered(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            agreement_version=version,
+            tx_hash=tx_hash,
+        )
+        return AgreementAmendmentRead.model_validate(amendment)
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post(
+    "/deals/{deal_id}/deadline-extension/challenge",
+    response_model=DeadlineExtensionChallengeResponse,
+    summary="Request EIP-712 challenge for post-funding deadline extension",
+)
+async def request_deadline_extension_challenge(
+    deal_id: uuid.UUID,
+    data: ProposeDeadlineExtensionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DeadlineExtensionChallengeResponse:
+    try:
+        return await consent_service.create_deadline_extension_challenge(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            new_deadline=data.new_deadline,
+        )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post(
+    "/deals/{deal_id}/deadline-extension/verify",
+    response_model=ConsentVerifyResponse,
+    summary="Submit signed EIP-712 challenge for post-funding deadline extension",
+)
+async def verify_deadline_extension_consent(
+    deal_id: uuid.UUID,
+    data: ConsentVerifyRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ConsentVerifyResponse:
+    try:
+        return await consent_service.verify_and_record_extension_consent(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            nonce=data.nonce,
+            signature=data.signature,
+        )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get(
+    "/deals/{deal_id}/deadline-extension/contract-payload",
+    response_model=ContractDeadlineExtensionPayloadResponse,
+    summary="Get verified contract-ready payload for extendDeliveryDeadline",
+)
+async def get_deadline_extension_payload(
+    deal_id: uuid.UUID,
+    new_deadline: int = Query(..., description="Target new deadline timestamp"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ContractDeadlineExtensionPayloadResponse:
+    try:
+        return await consent_service.get_deadline_extension_payload(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            new_deadline=new_deadline,
+        )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.post(
+    "/deals/{deal_id}/deadline-extension/confirm",
+    response_model=DeadlineExtensionRead,
+    summary="Confirm on-chain execution of deadline extension",
+)
+async def confirm_deadline_extension(
+    deal_id: uuid.UUID,
+    new_deadline: int = Query(..., description="Executed new deadline timestamp"),
+    tx_hash: str = Query(..., description="On-chain extension transaction hash"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DeadlineExtensionRead:
+    try:
+        record = await consent_service.execute_or_confirm_deadline_extension(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+            new_deadline=new_deadline,
+            tx_hash=tx_hash,
+        )
+        return DeadlineExtensionRead.model_validate(record)
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except consent_service.ConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get(
+    "/deals/{deal_id}/history",
+    response_model=AgreementLifecycleHistoryResponse,
+    summary="Get complete audit history of agreement amendments and deadline extensions",
+)
+async def get_agreement_history(
+    deal_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> AgreementLifecycleHistoryResponse:
+    try:
+        return await consent_service.get_agreement_lifecycle_history(
+            db=db,
+            user=current_user,
+            deal_id=deal_id,
+        )
+    except consent_service.NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except ValueError as exc:

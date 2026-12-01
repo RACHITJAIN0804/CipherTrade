@@ -830,3 +830,174 @@ class AgreementConsent(Base):
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
     offer: Mapped["Offer"] = relationship("Offer", foreign_keys=[offer_id])
     deal: Mapped["EscrowDeal | None"] = relationship("EscrowDeal", foreign_keys=[deal_id])
+
+
+class AgreementAmendment(Base):
+    """
+    Tracks sequential agreement amendments (v2..vN) prior to escrow funding.
+    Each record represents an agreed and/or registered amendment.
+    """
+    __tablename__ = "agreement_amendments"
+    __table_args__ = (
+        UniqueConstraint("deal_id", "agreement_version", name="uq_amendment_deal_version"),
+        Index("ix_agreement_amendments_deal", "deal_id"),
+        Index("ix_agreement_amendments_hash", "agreement_hash"),
+        Index("ix_agreement_amendments_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=_uuid
+    )
+    deal_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("escrow_deals.id", ondelete="CASCADE"), nullable=False
+    )
+    agreement_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    previous_agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+
+    # Amended commercial terms
+    token_address: Mapped[str] = mapped_column(String(42), nullable=False)
+    token_symbol: Mapped[str] = mapped_column(String(10), default="ETH", nullable=False)
+    token_decimals: Mapped[int] = mapped_column(Integer, default=18, nullable=False)
+    amount_base_units: Mapped[str] = mapped_column(String(78), nullable=False)
+    amount_eth: Mapped[float] = mapped_column(Numeric(20, 8), nullable=False)
+    fee_bps: Mapped[int] = mapped_column(Integer, nullable=False)
+    treasury_address: Mapped[str] = mapped_column(String(42), nullable=False)
+    delivery_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Identifiers & on-chain anchors
+    chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
+    contract_version: Mapped[str] = mapped_column(String(8), default="v3", nullable=False)
+
+    # Lifecycle status: PROPOSED, CONSENTED, REGISTERED, REJECTED, SUPERSEDED
+    status: Mapped[str] = mapped_column(String(20), default="PROPOSED", nullable=False)
+    registration_tx_hash: Mapped[str | None] = mapped_column(String(66), unique=True, nullable=True)
+    registered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+    deal: Mapped["EscrowDeal"] = relationship("EscrowDeal", foreign_keys=[deal_id])
+
+
+class DeadlineExtensionChallenge(Base):
+    """
+    Cryptographic challenge for post-funding deadline extension (EIP-712 typed-data).
+    Tied to an authenticated user and specific funded escrow deal.
+    """
+    __tablename__ = "deadline_extension_challenges"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=_uuid
+    )
+    deal_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("escrow_deals.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    party_role: Mapped[str] = mapped_column(String(16), nullable=False)
+    wallet_address: Mapped[str] = mapped_column(String(42), nullable=False, index=True)
+    chain_deal_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    deal_uuid_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    current_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
+    nonce: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
+
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+    deal: Mapped["EscrowDeal"] = relationship("EscrowDeal", foreign_keys=[deal_id])
+
+
+class DeadlineExtensionConsent(Base):
+    """
+    Verified cryptographic consent record for a post-funding deadline extension (EIP-712).
+    """
+    __tablename__ = "deadline_extension_consents"
+    __table_args__ = (
+        UniqueConstraint("deal_id", "party_role", "new_deadline", name="uq_extension_deal_party_deadline"),
+        Index("ix_deadline_extension_consents_deal", "deal_id"),
+        Index("ix_deadline_extension_consents_nonce", "nonce", unique=True),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=_uuid
+    )
+    deal_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("escrow_deals.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    party_role: Mapped[str] = mapped_column(String(16), nullable=False)
+    signer_wallet: Mapped[str] = mapped_column(String(42), nullable=False)
+    chain_deal_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    deal_uuid_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    current_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
+    nonce: Mapped[str] = mapped_column(String(64), nullable=False)
+    signature: Mapped[str] = mapped_column(String(132), nullable=False)
+    deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
+
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+    deal: Mapped["EscrowDeal"] = relationship("EscrowDeal", foreign_keys=[deal_id])
+
+
+class DeadlineExtension(Base):
+    """
+    Tracks completed post-funding deadline extensions.
+    Preserves original funding agreementHash while advancing deal deadline.
+    """
+    __tablename__ = "deadline_extensions"
+    __table_args__ = (
+        UniqueConstraint("deal_id", "new_deadline", name="uq_deadline_extension_deal_new_deadline"),
+        Index("ix_deadline_extensions_deal", "deal_id"),
+        Index("ix_deadline_extensions_status", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), primary_key=True, default=_uuid
+    )
+    deal_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("escrow_deals.id", ondelete="CASCADE"), nullable=False
+    )
+    chain_deal_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    deal_uuid_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
+    old_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    new_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="EXECUTED", nullable=False)
+    extension_tx_hash: Mapped[str | None] = mapped_column(String(66), unique=True, nullable=True)
+    executed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False
+    )
+
+    deal: Mapped["EscrowDeal"] = relationship("EscrowDeal", foreign_keys=[deal_id])
