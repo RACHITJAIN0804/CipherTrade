@@ -1508,3 +1508,47 @@ async def test_45_postgresql_unrelated_unique_constraint_never_triggers_recovery
         await escrow_service.get_or_create_draft_deal(db_session, offer_id, requesting_user=buyer)
 
     assert "escrow_deals_chain_deal_id_key" in str(exc_info.value)
+
+
+def test_46_asyncpg_adapter_wrapped_cause_uniqueness_classification():
+    """
+    Phase 6.2.2.3.7.5: Verifies SQLAlchemy AsyncAdapt_asyncpg_dbapi.IntegrityError
+    wrapping behavior, where exc.orig has sqlstate/pgcode='23505' and diag=None,
+    while constraint_name lives on exc.orig.__cause__ (asyncpg.exceptions.UniqueViolationError).
+    """
+    from app.services.escrow_service import _is_offer_id_uniqueness_collision
+    from sqlalchemy.exc import IntegrityError
+
+    class FakeAsyncpgUniqueViolation(Exception):
+        def __init__(self, constraint_name: str | None, sqlstate: str = "23505"):
+            super().__init__(f'duplicate key value violates unique constraint "{constraint_name}"')
+            self.sqlstate = sqlstate
+            self.constraint_name = constraint_name
+
+    class FakeAsyncAdaptIntegrityError(Exception):
+        def __init__(self, sqlstate: str | None = "23505"):
+            super().__init__("<class 'asyncpg.exceptions.UniqueViolationError'>")
+            self.pgcode = sqlstate
+            self.sqlstate = sqlstate
+            self.constraint_name = None
+            self.diag = None
+
+    # Exact offer uniqueness constraint via __cause__ -> True
+    orig_match = FakeAsyncAdaptIntegrityError("23505")
+    orig_match.__cause__ = FakeAsyncpgUniqueViolation("escrow_deals_offer_id_key", "23505")
+    assert _is_offer_id_uniqueness_collision(IntegrityError("stmt", {}, orig_match), "postgresql") is True
+
+    # Unrelated constraint via __cause__ -> False
+    orig_other = FakeAsyncAdaptIntegrityError("23505")
+    orig_other.__cause__ = FakeAsyncpgUniqueViolation("escrow_deals_chain_deal_id_key", "23505")
+    assert _is_offer_id_uniqueness_collision(IntegrityError("stmt", {}, orig_other), "postgresql") is False
+
+    # Missing constraint_name on both adapter and __cause__ -> False (no string fallback)
+    orig_none = FakeAsyncAdaptIntegrityError("23505")
+    orig_none.__cause__ = FakeAsyncpgUniqueViolation(None, "23505")
+    assert _is_offer_id_uniqueness_collision(IntegrityError("violates escrow_deals_offer_id_key", {}, orig_none), "postgresql") is False
+
+    # Non-23505 SQLSTATE on adapter fails closed even if __cause__ has constraint_name
+    orig_fk = FakeAsyncAdaptIntegrityError("23503")
+    orig_fk.__cause__ = FakeAsyncpgUniqueViolation("escrow_deals_offer_id_key", "23503")
+    assert _is_offer_id_uniqueness_collision(IntegrityError("stmt", {}, orig_fk), "postgresql") is False

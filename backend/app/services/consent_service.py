@@ -1544,21 +1544,10 @@ def _is_amendment_version_uniqueness_collision(exc: IntegrityError, dialect_name
         return False
 
     elif dialect_name in ("postgresql", "asyncpg"):
-        pgcode = (
-            getattr(orig, "pgcode", None)
-            or getattr(orig, "sqlstate", None)
-            or getattr(getattr(orig, "diag", None), "sqlstate", None)
+        return escrow_service._matches_postgres_unique_constraint(
+            exc,
+            ("uq_amendment_deal_version",),
         )
-        if pgcode is None or str(pgcode) != "23505":
-            return False
-        diag = getattr(orig, "diag", None)
-        constraint_name = (
-            getattr(diag, "constraint_name", None)
-            or getattr(orig, "constraint_name", None)
-        )
-        if not constraint_name or not isinstance(constraint_name, str):
-            return False
-        return constraint_name.strip().lower() == "uq_amendment_deal_version"
 
     return False
 

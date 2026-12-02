@@ -2727,3 +2727,44 @@ async def test_adv_http_api_auth_and_mandatory_tx_hash(client, db_session, setup
     )
     assert r_hist.status_code == 200
     assert r_hist.json()["original_funding_agreement_hash"] == deal.agreement_hash
+
+
+def test_adv_amend_19_asyncpg_wrapped_cause_classification():
+    """
+    Phase 6.2.2.3.7.5: Verifies _is_amendment_version_uniqueness_collision handles
+    SQLAlchemy's AsyncAdapt_asyncpg_dbapi.IntegrityError wrapping where diag/constraint_name
+    are None on exc.orig and present on exc.orig.__cause__.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    class FakeAsyncpgCause(Exception):
+        def __init__(self, constraint_name: str | None, sqlstate: str = "23505"):
+            super().__init__(f'duplicate key value violates unique constraint "{constraint_name}"')
+            self.sqlstate = sqlstate
+            self.constraint_name = constraint_name
+
+    class FakeAsyncAdaptOrig(Exception):
+        def __init__(self, sqlstate: str | None = "23505"):
+            super().__init__("<class 'asyncpg.exceptions.UniqueViolationError'>")
+            self.pgcode = sqlstate
+            self.sqlstate = sqlstate
+            self.constraint_name = None
+            self.diag = None
+
+    match_orig = FakeAsyncAdaptOrig("23505")
+    match_orig.__cause__ = FakeAsyncpgCause("uq_amendment_deal_version", "23505")
+    assert consent_service._is_amendment_version_uniqueness_collision(
+        IntegrityError("stmt", {}, match_orig), "postgresql"
+    ) is True
+
+    other_orig = FakeAsyncAdaptOrig("23505")
+    other_orig.__cause__ = FakeAsyncpgCause("agreement_amendments_registration_tx_hash_key", "23505")
+    assert consent_service._is_amendment_version_uniqueness_collision(
+        IntegrityError("stmt", {}, other_orig), "postgresql"
+    ) is False
+
+    missing_orig = FakeAsyncAdaptOrig("23505")
+    missing_orig.__cause__ = FakeAsyncpgCause(None, "23505")
+    assert consent_service._is_amendment_version_uniqueness_collision(
+        IntegrityError("uq_amendment_deal_version", {}, missing_orig), "postgresql"
+    ) is False

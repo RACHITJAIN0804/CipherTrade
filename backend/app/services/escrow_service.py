@@ -24,7 +24,7 @@ import logging
 import re
 import uuid
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -104,6 +104,62 @@ def resolve_contract_version(
     return "v1"
 
 
+def _matches_postgres_unique_constraint(
+    exc: IntegrityError,
+    expected_constraint_names: tuple[str, ...],
+) -> bool:
+    """
+    Determine whether a PostgreSQL IntegrityError was caused by SQLSTATE 23505
+    on one of the explicitly expected constraint names.
+
+    Walks ``exc.orig`` and its explicit ``__cause__`` chain (up to 4 hops)
+    because SQLAlchemy's ``AsyncAdapt_asyncpg_dbapi.IntegrityError`` copies
+    ``sqlstate``/``pgcode`` onto ``exc.orig`` while keeping ``constraint_name``
+    on the wrapped ``asyncpg.exceptions.UniqueViolationError`` at ``orig.__cause__``.
+    Never falls back to error message substring matching.
+    """
+    orig = getattr(exc, "orig", None)
+    if orig is None:
+        return False
+
+    orig_pgcode = (
+        getattr(orig, "pgcode", None)
+        or getattr(orig, "sqlstate", None)
+        or getattr(getattr(orig, "diag", None), "sqlstate", None)
+    )
+    if orig_pgcode is not None and str(orig_pgcode) != "23505":
+        return False
+
+    seen: set[int] = set()
+    curr: Any = orig
+    for _ in range(4):
+        if curr is None or id(curr) in seen:
+            break
+        seen.add(id(curr))
+
+        pgcode = (
+            getattr(curr, "pgcode", None)
+            or getattr(curr, "sqlstate", None)
+            or getattr(getattr(curr, "diag", None), "sqlstate", None)
+        )
+        diag = getattr(curr, "diag", None)
+        constraint_name = (
+            getattr(diag, "constraint_name", None)
+            or getattr(curr, "constraint_name", None)
+        )
+        if (
+            pgcode is not None
+            and str(pgcode) == "23505"
+            and isinstance(constraint_name, str)
+            and constraint_name.strip().lower() in expected_constraint_names
+        ):
+            return True
+
+        curr = getattr(curr, "__cause__", None)
+
+    return False
+
+
 def _is_offer_id_uniqueness_collision(exc: IntegrityError, dialect_name: str) -> bool:
     """
     Determine whether an IntegrityError was demonstrably caused by a uniqueness
@@ -133,31 +189,10 @@ def _is_offer_id_uniqueness_collision(exc: IntegrityError, dialect_name: str) ->
         return False
 
     elif dialect_name in ("postgresql", "asyncpg"):
-        # For PostgreSQL (asyncpg or psycopg2/psycopg):
-        # 1. SQLSTATE / pgcode must be present and strictly equal to '23505' (unique_violation)
-        pgcode = (
-            getattr(orig, "pgcode", None)
-            or getattr(orig, "sqlstate", None)
-            or getattr(getattr(orig, "diag", None), "sqlstate", None)
+        return _matches_postgres_unique_constraint(
+            exc,
+            ("escrow_deals_offer_id_key", "uq_escrow_deals_offer_id"),
         )
-        if pgcode is None or str(pgcode) != "23505":
-            return False
-
-        # 2. Structured constraint_name must be present from driver diagnostics
-        diag = getattr(orig, "diag", None)
-        constraint_name = (
-            getattr(diag, "constraint_name", None)
-            or getattr(orig, "constraint_name", None)
-        )
-        if not constraint_name or not isinstance(constraint_name, str):
-            return False
-
-        # 3. Strict equality match against the exact verified EscrowDeal.offer_id constraint names
-        cn = constraint_name.strip().lower()
-        if cn in ("escrow_deals_offer_id_key", "uq_escrow_deals_offer_id"):
-            return True
-
-        return False
 
     # Fail closed on any other / unknown dialect
     return False
