@@ -1,7 +1,7 @@
 """Create wallet_challenges table
 
 Revision ID: 20261116_0001
-Revises: None
+Revises: 20261115_0000
 Create Date: 2026-11-16 17:15:00.000000
 
 """
@@ -15,7 +15,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '20261116_0001'
-down_revision: Union[str, None] = None
+down_revision: Union[str, None] = '20261115_0000'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

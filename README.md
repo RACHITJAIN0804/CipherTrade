@@ -99,10 +99,48 @@ cd backend
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements-dev.txt
+alembic upgrade head
 uvicorn asgi:app --reload --port 8000
 ```
 
 Health check: http://localhost:8000/health
+
+#### PostgreSQL Production Initialization (Migration-Driven)
+
+Execute all database schema initialization via Alembic from the `backend/` working directory (application startup does **not** run `Base.metadata.create_all()`):
+
+```bash
+# 1. Provision an empty PostgreSQL database (example name: ciphertrade)
+# 2. Configure DATABASE_URL in backend/.env or environment:
+#    export DATABASE_URL="postgresql+asyncpg://<db_user>:<db_password>@<host>:5432/ciphertrade"
+
+cd backend
+alembic upgrade head
+alembic current
+uvicorn asgi:app --host 0.0.0.0 --port 8000
+```
+
+#### Upgrading an Existing PostgreSQL Database
+
+If your PostgreSQL database was initialized prior to `20261115_0000` (for example, already at `20261116_0001` or a later revision), follow this sequence before starting the updated backend:
+
+1. **Back up the existing database** (e.g., `pg_dump` snapshot before applying DDL changes).
+2. **Confirm the current Alembic revision** from `backend/`:
+   ```bash
+   cd backend
+   alembic current
+   ```
+3. **Verify the revision is `20261116_0001` or a later known revision.** Do **not** manually run `alembic stamp` on an existing database without first verifying its full schema and migration history; the baseline revision (`20261115_0000`) validates pre-existing tables/enums strictly and fails closed rather than repairing partial schemas.
+4. **Confirm the target `DATABASE_URL`** points to the intended database.
+5. **Apply pending migrations:**
+   ```bash
+   alembic upgrade head
+   ```
+6. **Verify the final revision matches `head` (`20261130_0001`):**
+   ```bash
+   alembic current
+   ```
+7. **Verify application and database health** after starting the backend (`GET /health` and DB query readiness).
 
 ### 3 — Frontend
 
@@ -134,10 +172,14 @@ anvil --chain-id 31337
 ## Running Tests
 
 ```powershell
-# Backend
+# Backend (run migration and API suites from backend/)
 cd backend
 .venv\Scripts\activate
 pytest -v
+
+# Backend V3 token/Solidity hashing parity test (requires repository-root CWD to read contracts/src/CipherTradeEscrowV3.sol)
+cd ..
+backend\.venv\Scripts\python.exe -m pytest backend/tests/test_v3_token_service_and_hashing.py -v
 
 # Frontend
 cd frontend
