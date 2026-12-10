@@ -481,7 +481,8 @@ async def test_16_eth_routes_to_v3_when_v3_address_configured(db_session: AsyncS
     assert chal.domain["version"] == "3"
     assert chal.domain["verifyingContract"] == TEST_V3_CONTRACT
     assert chal.message["token"] == ETH_SENTINEL_ADDRESS
-    assert chal.message["amount"] == 1500000000000000000
+    assert chal.message["amount"] == "1500000000000000000"
+    assert int(chal.message["amount"]) == 1500000000000000000
 
 
 @pytest.mark.asyncio
@@ -666,8 +667,25 @@ async def test_24_deal_chain_id_differs_from_settings_domain_and_challenge_use_d
     all strictly use the deal's chain ID.
     """
     ALT_CHAIN_ID = 11155111  # Sepolia
+    SEPOLIA_TREASURY = Web3.to_checksum_address("0x7777777777777777777777777777777777777777")
     buyer, seller, _ = await _create_test_users(db_session)
     req, offer = await _create_accepted_offer(db_session, buyer, seller, currency="USDC", amount=30.0)
+
+    settings = get_settings()
+    sepolia_v3_contract = Web3.to_checksum_address("0x0165878A594ca255338adfa4d48449f69242Eb8F")
+    monkeypatch.setattr(settings, "sepolia_escrow_v3_contract_address", sepolia_v3_contract)
+    monkeypatch.setattr(settings, "sepolia_treasury_address", SEPOLIA_TREASURY)
+    monkeypatch.setattr(settings, "sepolia_web3_rpc_url", "https://sepolia.rpc.example")
+    monkeypatch.setattr(settings, "treasury_address", None)
+
+    mock_w3 = MagicMock()
+    mock_w3.is_connected.return_value = True
+    mock_w3.eth.chain_id = ALT_CHAIN_ID
+    mock_w3.eth.get_code.return_value = b"\x60\x80\x60\x40"
+    mock_v3 = MagicMock()
+    mock_v3.functions.treasury.return_value.call.return_value = SEPOLIA_TREASURY
+    mock_v3.functions.feeBps.return_value.call.return_value = 250
+    mock_w3.eth.contract.return_value = mock_v3
 
     # Register USDC for ALT_CHAIN_ID in registry
     registry = get_token_registry()
@@ -679,38 +697,40 @@ async def test_24_deal_chain_id_differs_from_settings_domain_and_challenge_use_d
     )
     # Put verified token under ALT_CHAIN_ID
     registry._tokens[(ALT_CHAIN_ID, "USDC")] = alt_token
-    monkeypatch.setattr(registry, "get_v3_contract_address", lambda cid: TEST_V3_CONTRACT)
 
     # Establish draft deal with ALT_CHAIN_ID
     offer.chain_id = ALT_CHAIN_ID
     await db_session.commit()
 
-    deal = await escrow_service.get_or_create_draft_deal(db_session, offer.id, requesting_user=buyer)
-    assert deal.chain_id == ALT_CHAIN_ID
+    with patch("app.core.blockchain.get_web3", return_value=mock_w3):
+        deal = await escrow_service.get_or_create_draft_deal(db_session, offer.id, requesting_user=buyer)
+        assert deal.chain_id == ALT_CHAIN_ID
+        assert deal.treasury_address == SEPOLIA_TREASURY
 
-    # Buyer challenge
-    b_chal = await consent_service.create_consent_challenge(db_session, buyer, offer.id)
-    assert b_chal.domain["chainId"] == ALT_CHAIN_ID
-    db_chal = (
-        await db_session.execute(
-            select(AgreementConsentChallenge).where(AgreementConsentChallenge.nonce == b_chal.nonce)
-        )
-    ).scalar_one()
-    assert db_chal.chain_id == ALT_CHAIN_ID
+        # Buyer challenge
+        b_chal = await consent_service.create_consent_challenge(db_session, buyer, offer.id)
+        assert b_chal.domain["chainId"] == ALT_CHAIN_ID
+        db_chal = (
+            await db_session.execute(
+                select(AgreementConsentChallenge).where(AgreementConsentChallenge.nonce == b_chal.nonce)
+            )
+        ).scalar_one()
+        assert db_chal.chain_id == ALT_CHAIN_ID
 
-    # Sign and verify buyer consent
-    b_sig = _sign_challenge(b_chal, BUYER_PK)
-    await consent_service.verify_and_record_consent(db_session, buyer, offer.id, b_chal.nonce, b_sig)
+        # Sign and verify buyer consent
+        b_sig = _sign_challenge(b_chal, BUYER_PK)
+        await consent_service.verify_and_record_consent(db_session, buyer, offer.id, b_chal.nonce, b_sig)
 
-    # Seller challenge
-    s_chal = await consent_service.create_consent_challenge(db_session, seller, offer.id)
-    assert s_chal.domain["chainId"] == ALT_CHAIN_ID
-    s_sig = _sign_challenge(s_chal, SELLER_PK)
-    await consent_service.verify_and_record_consent(db_session, seller, offer.id, s_chal.nonce, s_sig)
+        # Seller challenge
+        s_chal = await consent_service.create_consent_challenge(db_session, seller, offer.id)
+        assert s_chal.domain["chainId"] == ALT_CHAIN_ID
+        s_sig = _sign_challenge(s_chal, SELLER_PK)
+        await consent_service.verify_and_record_consent(db_session, seller, offer.id, s_chal.nonce, s_sig)
 
-    # Funding payload
-    payload = await consent_service.get_contract_funding_payload(db_session, deal.id, buyer)
-    assert payload.commercial_agreement.dealId == str(deal.id)
+        # Funding payload
+        payload = await consent_service.get_contract_funding_payload(db_session, deal.id, buyer)
+        assert payload.commercial_agreement.dealId == str(deal.id)
+        assert payload.commercial_agreement.treasury == SEPOLIA_TREASURY
 
 
 @pytest.mark.asyncio

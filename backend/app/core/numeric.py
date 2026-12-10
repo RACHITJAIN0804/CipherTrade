@@ -22,7 +22,35 @@ UINT256_MAX = (1 << 256) - 1
 UINT256_MAX_STR = str(UINT256_MAX)
 UINT256_MAX_DECIMAL = Decimal(UINT256_MAX)
 
+# Signed 64-bit integer maximum ((1 << 63) - 1 = 9223372036854775807):
+# exact common upper bound supported by PostgreSQL BIGINT (INT8), SQLite INTEGER,
+# and Solidity uint256 for persisted Unix timestamps (seconds since epoch).
+UNIX_TIMESTAMP_MAX = (1 << 63) - 1
+UNIX_TIMESTAMP_MAX_STR = str(UNIX_TIMESTAMP_MAX)
+
 _DIGITS_ONLY_RE = re.compile(r"^\d+$")
+
+
+def validate_unix_timestamp(
+    value: Any,
+    field_name: str = "deadline",
+    *,
+    allow_zero: bool = False,
+) -> int:
+    """
+    Validate an integer Unix timestamp compatible with PostgreSQL BIGINT and SQLite INTEGER.
+
+    Rejects booleans, floats, strings, negative integers, zero (unless allow_zero=True),
+    and values exceeding UNIX_TIMESTAMP_MAX (2**63 - 1).
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} cannot be a boolean.")
+    if not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer Unix timestamp, got {type(value).__name__}.")
+    min_val = 0 if allow_zero else 1
+    if value < min_val or value > UNIX_TIMESTAMP_MAX:
+        raise ValueError(f"{field_name} must be within [{min_val}, {UNIX_TIMESTAMP_MAX}], got {value}.")
+    return value
 
 
 def validate_base_units_str(value: Any, field_name: str = "amount_base_units", allow_none: bool = False) -> Optional[str]:

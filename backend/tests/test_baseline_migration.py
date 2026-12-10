@@ -454,13 +454,14 @@ def test_migration_graph_linear_single_head():
     script = ScriptDirectory.from_config(cfg)
 
     heads = script.get_heads()
-    assert heads == ["20261130_0001"], f"Expected single head '20261130_0001', got {heads}"
+    assert heads == ["20261208_0001"], f"Expected single head '20261208_0001', got {heads}"
 
     bases = script.get_bases()
     assert bases == ["20261115_0000"], f"Expected single base '20261115_0000', got {bases}"
 
     revisions = [rev.revision for rev in script.walk_revisions()]
     expected_chain = [
+        "20261208_0001",
         "20261130_0001",
         "20261124_0001",
         "20261123_0001",
@@ -487,7 +488,7 @@ def test_fresh_database_upgrade_head_and_schema_parity():
         cfg = _make_alembic_config(connection=conn)
         command.upgrade(cfg, "head")
 
-        assert _get_current_revision(conn) == "20261130_0001"
+        assert _get_current_revision(conn) == "20261208_0001"
 
         insp = inspect(conn)
         tables = set(insp.get_table_names())
@@ -674,7 +675,7 @@ def test_existing_database_at_20261116_upgrades_without_rerunning_baseline(monke
         command.upgrade(cfg, "head")
 
         assert called["baseline_upgrade"] == 0, "Baseline 20261115_0000 must NOT rerun when DB is at 20261116_0001"
-        assert _get_current_revision(conn) == "20261130_0001"
+        assert _get_current_revision(conn) == "20261208_0001"
 
         assert conn.execute(text("SELECT COUNT(*) FROM users")).scalar_one() == 2
         assert conn.execute(text("SELECT COUNT(*) FROM requirements")).scalar_one() == 1
@@ -717,7 +718,7 @@ def test_compatible_preexisting_legacy_schema_preserved():
         cfg = _make_alembic_config(connection=conn)
         command.upgrade(cfg, "head")
 
-        assert _get_current_revision(conn) == "20261130_0001"
+        assert _get_current_revision(conn) == "20261208_0001"
         assert conn.execute(text("SELECT email FROM users WHERE id = :id"), {"id": u_id}).scalar_one() == "compat@test.com"
         assert EXPECTED_ALL_APP_TABLES.issubset(set(inspect(conn).get_table_names()))
 
@@ -1391,7 +1392,7 @@ def test_downgrade_to_base_clean_roundtrip_and_v3_guards_intact():
         assert remaining == set()
 
         command.upgrade(cfg, "head")
-        assert _get_current_revision(conn) == "20261130_0001"
+        assert _get_current_revision(conn) == "20261208_0001"
 
         b_id, s_id, r_id, o_id, d_id = [str(uuid.uuid4()) for _ in range(5)]
         conn.execute(
@@ -1705,7 +1706,7 @@ def test_live_postgresql_fresh_upgrade_and_downgrade(monkeypatch):
         command.upgrade(cfg, "head")
 
         def _check_fresh(sync_conn):
-            assert _get_current_revision(sync_conn) == "20261130_0001"
+            assert _get_current_revision(sync_conn) == "20261208_0001"
             insp = inspect(sync_conn)
             assert EXPECTED_ALL_APP_TABLES.issubset(set(insp.get_table_names()))
             ctx = MigrationContext.configure(
@@ -1837,7 +1838,7 @@ def test_live_postgresql_path_b_pristine_20261116_upgrade_bypasses_baseline(monk
         try:
             async with eng.connect() as conn:
                 ver = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-                assert ver == "20261130_0001"
+                assert ver == "20261208_0001"
                 assert (await conn.execute(text("SELECT COUNT(*) FROM users"))).scalar_one() == 2
                 assert (await conn.execute(text("SELECT COUNT(*) FROM conversations"))).scalar_one() == 1
                 assert (await conn.execute(text("SELECT COUNT(*) FROM wallet_challenges"))).scalar_one() == 1
@@ -2431,6 +2432,140 @@ def test_live_postgresql_al01_partial_unique_constraints_rejected(monkeypatch):
                 command.upgrade(cfg, "head")
             tbls_after, deal_cnt = asyncio.run(_inspect_state("escrow_deals"))
             assert "conversations" not in tbls_after and "alembic_version" not in tbls_after and deal_cnt == 1
+    finally:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        get_settings.cache_clear()
+
+
+def test_20261208_0001_bigint_deadline_upgrade_downgrade_and_pg_ddl(monkeypatch):
+    """
+    Phase 6.2.2.3.10.27 (AUD-10.26-01): Verify forward migration 20261208_0001:
+    - Widens all 13 persisted Unix timestamp/deadline columns across 8 tables to BigInteger.
+    - Preserves pre-existing 20261130_0001 rows and supports values > 2^31-1 up to UNIX_TIMESTAMP_MAX.
+    - Refuses downgrade if any persisted timestamp > 2^31-1; cleanly narrows back when safe.
+    - Emits dialect-valid PostgreSQL ALTER TYPE BIGINT DDL in offline SQL mode.
+    """
+    import io
+    from app.config import get_settings
+    from app.core.numeric import UNIX_TIMESTAMP_MAX
+
+    engine = create_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        cfg = _make_alembic_config(connection=conn)
+        command.upgrade(cfg, "20261130_0001")
+        assert _get_current_revision(conn) == "20261130_0001"
+
+        # Seed existing row before upgrade to ensure non-destructive preservation
+        b_id, s_id, r_id, o_id, d_id, a_id = [str(uuid.uuid4()) for _ in range(6)]
+        conn.execute(
+            text(
+                "INSERT INTO users (id, email, display_name, hashed_password, primary_role, is_active, created_at, updated_at) "
+                "VALUES (:id, 'mig_b@t.c', 'MB', 'h', 'BUYER', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"id": b_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO users (id, email, display_name, hashed_password, primary_role, is_active, created_at, updated_at) "
+                "VALUES (:id, 'mig_s@t.c', 'MS', 'h', 'SELLER', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"id": s_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO requirements (id, buyer_id, title, description, category, currency, status, created_at, updated_at) "
+                "VALUES (:id, :bid, 'Mig Req', 'Mig Desc', 'Cat', 'ETH', 'ACTIVE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"id": r_id, "bid": b_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO offers (id, requirement_id, seller_id, price_eth, currency, token_decimals, price_base_units, delivery_deadline, terms, status, created_at, updated_at) "
+                "VALUES (:id, :rid, :sid, 1.0, 'ETH', 18, '1000000000000000000', 1900000000, 'Mig Offer Terms', 'ACCEPTED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"id": o_id, "rid": r_id, "sid": s_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO escrow_deals (id, offer_id, buyer_id, seller_id, contract_version, amount_eth, token_symbol, token_decimals, amount_base_units, agreement_version, deadline_ts, created_at, updated_at) "
+                "VALUES (:id, :oid, :bid, :sid, 'v3', 1.0, 'ETH', 18, '1000000000000000000', 1, 1900000000, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"id": d_id, "oid": o_id, "bid": b_id, "sid": s_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO agreement_amendments (id, deal_id, agreement_version, previous_agreement_hash, agreement_hash, token_address, token_symbol, token_decimals, amount_base_units, amount_eth, fee_bps, treasury_address, delivery_deadline, chain_id, contract_address, contract_version, status, created_at, updated_at) "
+                "VALUES (:id, :did, 2, :prevh, :agh, '0x0000000000000000000000000000000000000000', 'ETH', 18, '1000000000000000000', 1.0, 250, '0x1111111111111111111111111111111111111111', 1950000000, 31337, '0x2222222222222222222222222222222222222222', 'v3', 'PROPOSED', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"id": a_id, "did": d_id, "prevh": "0x" + "0" * 64, "agh": "0x" + "1" * 64},
+        )
+        conn.commit()
+
+        # Upgrade cleanly to 20261208_0001
+        command.upgrade(cfg, "head")
+        assert _get_current_revision(conn) == "20261208_0001"
+        assert conn.execute(text("SELECT delivery_deadline FROM agreement_amendments WHERE id = :id"), {"id": a_id}).scalar_one() == 1950000000
+
+        insp = inspect(conn)
+        expected_bigint_cols = {
+            "offers": ("delivery_deadline",),
+            "escrow_deals": ("deadline_ts",),
+            "agreement_consent_challenges": ("deadline",),
+            "agreement_consents": ("deadline",),
+            "agreement_amendments": ("delivery_deadline",),
+            "deadline_extension_challenges": ("current_deadline", "new_deadline", "deadline"),
+            "deadline_extension_consents": ("current_deadline", "new_deadline", "deadline"),
+            "deadline_extensions": ("old_deadline", "new_deadline"),
+        }
+        for tbl, cols in expected_bigint_cols.items():
+            col_types = {c["name"]: str(c["type"]).upper() for c in insp.get_columns(tbl)}
+            for col in cols:
+                assert "BIGINT" in col_types[col], f"{tbl}.{col} expected BIGINT, got {col_types[col]}"
+
+        # Store UNIX_TIMESTAMP_MAX (2^63-1) -> downgrade guard must abort cleanly
+        conn.execute(
+            text("UPDATE agreement_amendments SET delivery_deadline = :dl WHERE id = :id"),
+            {"dl": UNIX_TIMESTAMP_MAX, "id": a_id},
+        )
+        conn.commit()
+        assert conn.execute(text("SELECT delivery_deadline FROM agreement_amendments WHERE id = :id"), {"id": a_id}).scalar_one() == UNIX_TIMESTAMP_MAX
+
+        with pytest.raises(RuntimeError, match="Downgrade aborted"):
+            command.downgrade(cfg, "20261130_0001")
+        assert _get_current_revision(conn) == "20261208_0001"
+
+        # Test > INT32_MAX (2^31 = 2147483648) also triggers downgrade guard
+        conn.execute(
+            text("UPDATE agreement_amendments SET delivery_deadline = :dl WHERE id = :id"),
+            {"dl": (1 << 31), "id": a_id},
+        )
+        conn.commit()
+        with pytest.raises(RuntimeError, match="Downgrade aborted"):
+            command.downgrade(cfg, "20261130_0001")
+
+        # When back within INT32 range, downgrade succeeds cleanly
+        conn.execute(
+            text("UPDATE agreement_amendments SET delivery_deadline = 1950000000 WHERE id = :id"),
+            {"id": a_id},
+        )
+        conn.commit()
+        command.downgrade(cfg, "20261130_0001")
+        assert _get_current_revision(conn) == "20261130_0001"
+
+    # Offline PostgreSQL SQL verification for 20261208_0001 upgrade DDL
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://user:pass@localhost:5432/ciphertrade")
+    get_settings.cache_clear()
+    try:
+        pg_buf = io.StringIO()
+        cfg_pg = _make_alembic_config(db_url="postgresql+asyncpg://user:pass@localhost:5432/ciphertrade")
+        cfg_pg.output_buffer = pg_buf
+        command.upgrade(cfg_pg, "20261130_0001:20261208_0001", sql=True)
+        sql_out = pg_buf.getvalue()
+        assert "ALTER TABLE offers ALTER COLUMN delivery_deadline TYPE BIGINT" in sql_out
+        assert "ALTER TABLE escrow_deals ALTER COLUMN deadline_ts TYPE BIGINT" in sql_out
+        assert "ALTER TABLE agreement_amendments ALTER COLUMN delivery_deadline TYPE BIGINT" in sql_out
+        assert "ALTER TABLE deadline_extension_challenges ALTER COLUMN new_deadline TYPE BIGINT" in sql_out
+        assert "ALTER TABLE deadline_extensions ALTER COLUMN new_deadline TYPE BIGINT" in sql_out
     finally:
         monkeypatch.delenv("DATABASE_URL", raising=False)
         get_settings.cache_clear()

@@ -24,7 +24,7 @@ from web3.contract import Contract
 from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
 from app.config import Settings, get_settings
-from app.core.blockchain import get_web3
+from app.core.blockchain import get_web3, resolve_rpc_url_for_chain, scrub_rpc_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -257,19 +257,103 @@ class TokenRegistry:
     """
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
+        self._explicit_settings: bool = settings is not None
         self.settings: Settings = settings or get_settings()
         self._tokens: Dict[Tuple[int, str], TokenMetadata] = {}
         self._load_configured_tokens()
 
+    @staticmethod
+    def _validate_configured_erc20_address(
+        raw_addr: Any,
+        *,
+        setting_name: str,
+        chain_id: int,
+    ) -> Optional[str]:
+        """Validate optional ERC-20 config address: blank/None is absent; invalid or zero fails closed."""
+        if raw_addr is None:
+            return None
+        if not isinstance(raw_addr, str):
+            raise TokenConfigurationError(
+                f"{setting_name} on chain_id {chain_id} must be a valid Ethereum contract address string."
+            )
+        cleaned = raw_addr.strip()
+        if not cleaned:
+            return None
+        if not Web3.is_address(cleaned):
+            raise TokenConfigurationError(
+                f"{setting_name} on chain_id {chain_id} is malformed: invalid Ethereum contract address."
+            )
+        checksummed = Web3.to_checksum_address(cleaned)
+        if checksummed == ETH_SENTINEL_ADDRESS:
+            raise TokenConfigurationError(
+                f"{setting_name} on chain_id {chain_id} cannot be the zero address ({ETH_SENTINEL_ADDRESS})."
+            )
+        return checksummed
+
+    @classmethod
+    def validate_chain_tokens(
+        cls,
+        tokens: List[TokenMetadata],
+        chain_id: int,
+    ) -> List[TokenMetadata]:
+        """
+        Verify same-chain token registry invariants:
+        - Every entry belongs strictly to `chain_id`.
+        - Normalized symbol collisions on the same chain are rejected.
+        - Duplicate token addresses on the same chain are rejected deterministically.
+        """
+        seen_by_addr: Dict[str, TokenMetadata] = {}
+        seen_by_sym: Dict[str, TokenMetadata] = {}
+
+        for meta in tokens:
+            if int(meta.chain_id) != int(chain_id):
+                raise TokenConfigurationError(
+                    f"Token '{meta.symbol}' has mismatched chain_id {meta.chain_id}; expected {chain_id}."
+                )
+            norm_sym = cls.normalize_symbol(meta.symbol)
+            if norm_sym in seen_by_sym:
+                raise TokenConfigurationError(
+                    f"Conflicting duplicate symbol '{norm_sym}' configured on chain_id {chain_id}."
+                )
+            seen_by_sym[norm_sym] = meta
+
+            if meta.token_type == TokenType.NATIVE:
+                addr_chk = ETH_SENTINEL_ADDRESS
+                if meta.token_address != ETH_SENTINEL_ADDRESS:
+                    raise TokenConfigurationError(
+                        f"Native token '{norm_sym}' on chain_id {chain_id} must use sentinel {ETH_SENTINEL_ADDRESS}."
+                    )
+            else:
+                if not Web3.is_address(meta.token_address):
+                    raise TokenConfigurationError(
+                        f"ERC20 token '{norm_sym}' on chain_id {chain_id} has invalid contract address."
+                    )
+                addr_chk = Web3.to_checksum_address(meta.token_address)
+                if addr_chk == ETH_SENTINEL_ADDRESS:
+                    raise TokenConfigurationError(
+                        f"ERC20 token '{norm_sym}' on chain_id {chain_id} cannot use zero address."
+                    )
+
+            addr_key = addr_chk.lower()
+            if addr_key in seen_by_addr:
+                existing = seen_by_addr[addr_key]
+                raise TokenConfigurationError(
+                    f"Duplicate token address {addr_chk} configured on chain_id {chain_id} "
+                    f"for symbols '{existing.symbol}' and '{norm_sym}'."
+                )
+            seen_by_addr[addr_key] = meta
+
+        return tokens
+
     def _load_configured_tokens(self) -> None:
         """
         Populate initial CONFIGURED metadata from settings.
-        Missing required addresses produce an explicit unavailable state rather than fallback.
+        Blank/None optional token settings omit the optional asset, while malformed,
+        zero, or same-chain duplicate ERC-20 addresses fail closed immediately.
         """
         self._tokens.clear()
 
         # ── Anvil (31337) ──────────────────────────────────────────────────────────
-        # ETH
         self._tokens[(CHAIN_ID_ANVIL, "ETH")] = TokenMetadata(
             symbol="ETH",
             name="Ether",
@@ -282,14 +366,17 @@ class TokenRegistry:
             trust_level=TrustLevel.CONFIGURED,
         )
 
-        # Anvil USDC
-        anvil_usdc = getattr(self.settings, "anvil_usdc_contract_address", None)
-        if anvil_usdc and Web3.is_address(anvil_usdc):
+        anvil_usdc = self._validate_configured_erc20_address(
+            getattr(self.settings, "anvil_usdc_contract_address", None),
+            setting_name="ANVIL_USDC_CONTRACT_ADDRESS",
+            chain_id=CHAIN_ID_ANVIL,
+        )
+        if anvil_usdc is not None:
             self._tokens[(CHAIN_ID_ANVIL, "USDC")] = TokenMetadata(
                 symbol="USDC",
                 name="USD Coin (Anvil Mock)",
                 chain_id=CHAIN_ID_ANVIL,
-                token_address=Web3.to_checksum_address(anvil_usdc),
+                token_address=anvil_usdc,
                 decimals=6,
                 token_type=TokenType.ERC20,
                 is_enabled=True,
@@ -297,14 +384,17 @@ class TokenRegistry:
                 trust_level=TrustLevel.CONFIGURED,
             )
 
-        # Anvil USDT (Project-controlled mock, void-return)
-        anvil_usdt = getattr(self.settings, "anvil_usdt_contract_address", None)
-        if anvil_usdt and Web3.is_address(anvil_usdt):
+        anvil_usdt = self._validate_configured_erc20_address(
+            getattr(self.settings, "anvil_usdt_contract_address", None),
+            setting_name="ANVIL_USDT_CONTRACT_ADDRESS",
+            chain_id=CHAIN_ID_ANVIL,
+        )
+        if anvil_usdt is not None:
             self._tokens[(CHAIN_ID_ANVIL, "USDT")] = TokenMetadata(
                 symbol="USDT",
                 name="Tether USD (CipherTrade Mock)",
                 chain_id=CHAIN_ID_ANVIL,
-                token_address=Web3.to_checksum_address(anvil_usdt),
+                token_address=anvil_usdt,
                 decimals=6,
                 token_type=TokenType.ERC20,
                 is_enabled=True,
@@ -313,7 +403,6 @@ class TokenRegistry:
             )
 
         # ── Sepolia (11155111) ────────────────────────────────────────────────────
-        # ETH
         self._tokens[(CHAIN_ID_SEPOLIA, "ETH")] = TokenMetadata(
             symbol="ETH",
             name="Ether",
@@ -326,14 +415,17 @@ class TokenRegistry:
             trust_level=TrustLevel.CONFIGURED,
         )
 
-        # Sepolia USDC - Configured Address only (NO implicit module-level fallback)
-        sepolia_usdc = getattr(self.settings, "sepolia_usdc_contract_address", None)
-        if sepolia_usdc and Web3.is_address(sepolia_usdc):
+        sepolia_usdc = self._validate_configured_erc20_address(
+            getattr(self.settings, "sepolia_usdc_contract_address", None),
+            setting_name="SEPOLIA_USDC_CONTRACT_ADDRESS",
+            chain_id=CHAIN_ID_SEPOLIA,
+        )
+        if sepolia_usdc is not None:
             self._tokens[(CHAIN_ID_SEPOLIA, "USDC")] = TokenMetadata(
                 symbol="USDC",
                 name="USD Coin",
                 chain_id=CHAIN_ID_SEPOLIA,
-                token_address=Web3.to_checksum_address(sepolia_usdc),
+                token_address=sepolia_usdc,
                 decimals=6,
                 token_type=TokenType.ERC20,
                 is_enabled=True,
@@ -341,20 +433,27 @@ class TokenRegistry:
                 trust_level=TrustLevel.CONFIGURED,
             )
 
-        # Sepolia USDT - Project-controlled Mock only
-        sepolia_usdt = getattr(self.settings, "sepolia_usdt_contract_address", None)
-        if sepolia_usdt and Web3.is_address(sepolia_usdt):
+        sepolia_usdt = self._validate_configured_erc20_address(
+            getattr(self.settings, "sepolia_usdt_contract_address", None),
+            setting_name="SEPOLIA_USDT_CONTRACT_ADDRESS",
+            chain_id=CHAIN_ID_SEPOLIA,
+        )
+        if sepolia_usdt is not None:
             self._tokens[(CHAIN_ID_SEPOLIA, "USDT")] = TokenMetadata(
                 symbol="USDT",
                 name="Tether USD (CipherTrade Mock)",
                 chain_id=CHAIN_ID_SEPOLIA,
-                token_address=Web3.to_checksum_address(sepolia_usdt),
+                token_address=sepolia_usdt,
                 decimals=6,
                 token_type=TokenType.ERC20,
                 is_enabled=True,
                 is_funding_permitted=True,
                 trust_level=TrustLevel.CONFIGURED,
             )
+
+        for cid in sorted(SUPPORTED_CHAIN_IDS):
+            chain_entries = [t for (entry_cid, _), t in self._tokens.items() if entry_cid == cid]
+            self.validate_chain_tokens(chain_entries, cid)
 
     @staticmethod
     def normalize_symbol(symbol: str) -> str:
@@ -387,11 +486,15 @@ class TokenRegistry:
         return self._tokens[key]
 
     def get_all_tokens(self, chain_id: Optional[int] = None) -> List[TokenMetadata]:
-        """Return all configured tokens, optionally filtered by chain ID."""
+        """Return all configured tokens, optionally filtered by chain ID, enforcing same-chain uniqueness invariants."""
         if chain_id is not None:
             if chain_id not in SUPPORTED_CHAIN_IDS:
                 raise UnsupportedChainError(f"Unsupported chain_id: {chain_id}")
-            return [t for (cid, _), t in self._tokens.items() if cid == chain_id]
+            entries = [t for (cid, _), t in self._tokens.items() if cid == chain_id]
+            return self.validate_chain_tokens(entries, chain_id)
+        for cid in sorted(SUPPORTED_CHAIN_IDS):
+            entries = [t for (entry_cid, _), t in self._tokens.items() if entry_cid == cid]
+            self.validate_chain_tokens(entries, cid)
         return list(self._tokens.values())
 
     def get_v3_contract_address(self, chain_id: int) -> str:
@@ -410,12 +513,25 @@ class TokenRegistry:
         else:
             addr = None
 
-        if not addr or not Web3.is_address(addr):
+        if chain_id == CHAIN_ID_SEPOLIA:
+            from app.core.blockchain import validate_sepolia_v3_contract_address
+
+            try:
+                return validate_sepolia_v3_contract_address(addr, self.settings)
+            except ValueError as exc:
+                raise TokenConfigurationError(str(exc)) from exc
+
+        if not addr or not str(addr).strip() or not Web3.is_address(str(addr).strip()):
             raise TokenConfigurationError(
                 f"CipherTradeEscrowV3 address is not configured or invalid for chain_id {chain_id}"
             )
 
-        return Web3.to_checksum_address(addr)
+        checksummed = Web3.to_checksum_address(str(addr).strip())
+        if checksummed == ETH_SENTINEL_ADDRESS:
+            raise TokenConfigurationError(
+                f"CipherTradeEscrowV3 address cannot be the zero address for chain_id {chain_id}"
+            )
+        return checksummed
 
     def verify_token_on_chain(
         self,
@@ -441,7 +557,13 @@ class TokenRegistry:
           and revokes is_funding_permitted (sets to False).
         """
         current_meta = self.get_token(chain_id, symbol)
-        client = w3 or get_web3()
+        target_rpc: Optional[str] = None
+        if w3 is not None:
+            client = w3
+        else:
+            target_rpc = resolve_rpc_url_for_chain(chain_id, self.settings)
+            default_rpc = str(getattr(self.settings, "web3_rpc_url", "") or "").strip()
+            client = get_web3() if target_rpc == default_rpc else get_web3(rpc_url=target_rpc)
 
         try:
             # Check RPC connectivity
@@ -490,7 +612,8 @@ class TokenRegistry:
                     on_chain_decimals = erc20_contract.functions.decimals().call()
                 except Exception as exc:
                     raise VerificationError(
-                        f"Failed to query decimals() on {current_meta.symbol} at {token_addr}: {exc}"
+                        f"Failed to query decimals() on {current_meta.symbol} at {token_addr}: "
+                        f"{scrub_rpc_secrets(str(exc), target_rpc)}"
                     ) from exc
 
                 if on_chain_decimals != current_meta.decimals:
@@ -510,14 +633,19 @@ class TokenRegistry:
                             current_meta.symbol,
                         )
                 except Exception as sym_err:
-                    logger.debug("Optional on-chain symbol() query failed for %s: %s", token_addr, sym_err)
+                    logger.debug(
+                        "Optional on-chain symbol() query failed for %s: %s",
+                        token_addr,
+                        scrub_rpc_secrets(str(sym_err), target_rpc),
+                    )
 
                 # 5. V3 allowlist check
                 try:
                     is_allowed = v3_contract.functions.isTokenAllowed(token_addr).call()
                 except Exception as exc:
                     raise VerificationError(
-                        f"Failed to check isTokenAllowed({token_addr}) on V3 escrow {v3_addr}: {exc}"
+                        f"Failed to check isTokenAllowed({token_addr}) on V3 escrow {v3_addr}: "
+                        f"{scrub_rpc_secrets(str(exc), target_rpc)}"
                     ) from exc
 
                 if not is_allowed:
@@ -548,7 +676,7 @@ class TokenRegistry:
             return verified_meta
 
         except Exception as exc:
-            failure_reason = str(exc)
+            failure_reason = scrub_rpc_secrets(str(exc), target_rpc)
             logger.warning(
                 "Verification failed for token %s on chain %d: %s",
                 current_meta.symbol,
@@ -609,9 +737,15 @@ class TokenRegistry:
 
     def refresh_registry(self) -> None:
         """
-        Reload initial configured metadata from settings, resetting any cached verification.
-        Used after allowlist changes or contract redeployments.
+        Reload initial configured metadata from settings, resetting any cached verification
+        and V3 treasury/fee parity cache.
+        Used after allowlist changes, settings cache clears, or contract redeployments.
         """
+        if not self._explicit_settings:
+            self.settings = get_settings()
+        from app.core.blockchain import clear_v3_parity_cache
+
+        clear_v3_parity_cache()
         self._load_configured_tokens()
 
     @staticmethod

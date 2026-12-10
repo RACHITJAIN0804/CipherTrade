@@ -1,12 +1,21 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { BrowserProvider, JsonRpcSigner, getAddress } from 'ethers';
 import {
   ANVIL_CHAIN_ID,
   ANVIL_CHAIN_ID_HEX,
   ANVIL_RPC_URL,
   ANVIL_CHAIN_NAME,
+  SEPOLIA_CHAIN_ID,
   formatAddress,
+  getNetworkDisplayName,
+  isSupportedChainId,
+  resolveAccountsChangedState,
+  resolveChainChangedState,
+  scrubProviderErrorMessage,
+  switchOrAddEthereumChain,
+  validateSiweChallengeMessage,
 } from '../utils/wallet';
+import { getConfiguredDefaultChainId, getSupportedChainIds } from '../config/contracts';
 import { useAuth } from './AuthContext';
 import { requestWalletChallenge, verifyWalletSignature } from '../services/walletVerificationService';
 
@@ -15,6 +24,7 @@ export {
   ANVIL_CHAIN_ID_HEX,
   ANVIL_RPC_URL,
   ANVIL_CHAIN_NAME,
+  SEPOLIA_CHAIN_ID,
   formatAddress,
 };
 
@@ -23,8 +33,12 @@ const WALLET_CONNECTED_KEY = 'ciphertrade_wallet_connected';
 export interface WalletContextValue {
   account: string | null;
   chainId: number | null;
+  defaultChainId: number;
+  supportedChainIds: number[];
+  networkName: string;
   isConnected: boolean;
   isConnecting: boolean;
+  isSupportedNetwork: boolean;
   isCorrectNetwork: boolean;
   walletError: string | null;
   isMetaMaskInstalled: boolean;
@@ -32,20 +46,21 @@ export interface WalletContextValue {
   signer: JsonRpcSigner | null;
   connectWallet: () => Promise<void>;
   disconnectWallet: () => void;
+  switchToChain: (targetChainId: number) => Promise<boolean>;
   switchToAnvil: () => Promise<void>;
+  isChainMatch: (requiredChainId?: number | null) => boolean;
   clearWalletError: () => void;
   formatAddress: (addr?: string | null) => string;
 
-  // Phase 5D.1: Cryptographic Wallet Ownership Verification (SIWE)
+  // Cryptographic Wallet Ownership Verification (SIWE)
   isWalletVerified: boolean;
   isVerifyingWallet: boolean;
   walletVerificationError: string | null;
-  verifyWalletOwnership: () => Promise<boolean>;
+  verifyWalletOwnership: (expectedChainId?: number) => Promise<boolean>;
   clearWalletVerificationError: () => void;
 }
 
 const WalletContext = createContext<WalletContextValue | null>(null);
-
 
 interface ProviderRpcError extends Error {
   code: number;
@@ -62,28 +77,50 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [provider, setProvider] = useState<BrowserProvider | null>(null);
   const [signer, setSigner] = useState<JsonRpcSigner | null>(null);
 
-  // SIWE Verification state
   const [isVerifyingWallet, setIsVerifyingWallet] = useState(false);
   const [walletVerificationError, setWalletVerificationError] = useState<string | null>(null);
+  const connectionSeqRef = useRef(0);
+  const accountRef = useRef<string | null>(null);
+  const chainIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    accountRef.current = account;
+    chainIdRef.current = chainId;
+  }, [account, chainId]);
+
+  const supportedChainIds = getSupportedChainIds();
+  let defaultChainId = ANVIL_CHAIN_ID;
+  try {
+    defaultChainId = getConfiguredDefaultChainId();
+  } catch {
+    defaultChainId = ANVIL_CHAIN_ID;
+  }
 
   const isMetaMaskInstalled = typeof window !== 'undefined' && !!window.ethereum;
   const isConnected = !!account;
-  const isCorrectNetwork = chainId === ANVIL_CHAIN_ID;
+  const isSupportedNetwork = isSupportedChainId(chainId);
+  const isCorrectNetwork = isSupportedNetwork;
+  const networkName = getNetworkDisplayName(chainId);
 
-  // True if connected MetaMask wallet matches the user's verified profile wallet_address
   const isWalletVerified = Boolean(
     account &&
-    user?.wallet_address &&
-    account.toLowerCase() === user.wallet_address.toLowerCase()
+      user?.wallet_address &&
+      account.toLowerCase() === user.wallet_address.toLowerCase()
   );
 
-  const clearWalletError = useCallback(() => {
-    setWalletError(null);
-  }, []);
+  const clearWalletError = useCallback(() => setWalletError(null), []);
+  const clearWalletVerificationError = useCallback(() => setWalletVerificationError(null), []);
 
-  const clearWalletVerificationError = useCallback(() => {
-    setWalletVerificationError(null);
-  }, []);
+  const isChainMatch = useCallback(
+    (requiredChainId?: number | null) => {
+      if (chainId === null) return false;
+      if (requiredChainId !== undefined && requiredChainId !== null) {
+        return chainId === requiredChainId;
+      }
+      return isSupportedNetwork;
+    },
+    [chainId, isSupportedNetwork]
+  );
 
   const disconnectWallet = useCallback(() => {
     setAccount(null);
@@ -100,82 +137,93 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const initProviderAndSigner = useCallback(
+    async (ethereum: NonNullable<typeof window.ethereum>, targetAccount?: string): Promise<number | null> => {
+      const seq = ++connectionSeqRef.current;
+      try {
+        const browserProvider = new BrowserProvider(ethereum);
+        const network = await browserProvider.getNetwork();
+        if (seq !== connectionSeqRef.current) return null;
+
+        const currentChainId = Number(network.chainId);
+        setProvider(browserProvider);
+        setChainId(currentChainId);
+
+        let currentSigner: JsonRpcSigner | null = null;
+        try {
+          currentSigner = await browserProvider.getSigner();
+        } catch {
+          currentSigner = null;
+        }
+        if (seq !== connectionSeqRef.current) return null;
+        setSigner(currentSigner);
+
+        if (targetAccount) {
+          setAccount(getAddress(targetAccount));
+        } else if (currentSigner) {
+          const addr = await currentSigner.getAddress();
+          if (seq !== connectionSeqRef.current) return null;
+          setAccount(getAddress(addr));
+        }
+
+        if (isSupportedChainId(currentChainId)) {
+          setWalletError(null);
+        } else {
+          setWalletError(
+            `Unsupported network (${currentChainId}). Please switch to Anvil Local (${ANVIL_CHAIN_ID}) or Ethereum Sepolia (${SEPOLIA_CHAIN_ID}).`
+          );
+        }
+
+        return currentChainId;
+      } catch (err: unknown) {
+        if (seq === connectionSeqRef.current) {
+          setWalletError(scrubProviderErrorMessage(err, 'Failed to initialize wallet connection.'));
+        }
+        return null;
+      }
+    },
+    []
+  );
+
+  const switchToChain = useCallback(
+    async (targetChainId: number): Promise<boolean> => {
+      if (!window.ethereum) {
+        setWalletError('MetaMask is not installed. Please install MetaMask to switch networks.');
+        return false;
+      }
+      setWalletError(null);
+      try {
+        await switchOrAddEthereumChain(window.ethereum, targetChainId);
+        // Revalidate live provider chain ID after switch completes
+        const activeChainId = await initProviderAndSigner(window.ethereum);
+        if (activeChainId !== targetChainId) {
+          setWalletError(
+            `Wallet remained on chain ${activeChainId ?? 'unknown'} instead of requested ${getNetworkDisplayName(targetChainId)}.`
+          );
+          return false;
+        }
+        return true;
+      } catch (switchError: unknown) {
+        const err = switchError as ProviderRpcError;
+        if (err.code === 4001) {
+          setWalletError('Network switch request was rejected in MetaMask.');
+        } else {
+          setWalletError(
+            scrubProviderErrorMessage(
+              switchError,
+              `Failed to switch to ${getNetworkDisplayName(targetChainId)}.`
+            )
+          );
+        }
+        return false;
+      }
+    },
+    [initProviderAndSigner]
+  );
 
   const switchToAnvil = useCallback(async () => {
-    if (!window.ethereum) {
-      setWalletError('MetaMask is not installed. Please install MetaMask to switch networks.');
-      return;
-    }
-
-    setWalletError(null);
-    try {
-      await window.ethereum.request({
-        method: 'wallet_switchEthereumChain',
-        params: [{ chainId: ANVIL_CHAIN_ID_HEX }],
-      });
-    } catch (switchError: unknown) {
-      const err = switchError as ProviderRpcError;
-      // 4902 indicates that the chain has not been added to MetaMask yet
-      if (err.code === 4902 || err.message?.includes('Unrecognized chain ID')) {
-        try {
-          await window.ethereum.request({
-            method: 'wallet_addEthereumChain',
-            params: [
-              {
-                chainId: ANVIL_CHAIN_ID_HEX,
-                chainName: ANVIL_CHAIN_NAME,
-                rpcUrls: [ANVIL_RPC_URL],
-                nativeCurrency: {
-                  name: 'Ether',
-                  symbol: 'ETH',
-                  decimals: 18,
-                },
-              },
-            ],
-          });
-        } catch (addError: unknown) {
-          const addErr = addError as ProviderRpcError;
-          if (addErr.code === 4001) {
-            setWalletError('Network addition request was rejected in MetaMask.');
-          } else {
-            setWalletError(addErr.message || 'Failed to add Anvil Local network to MetaMask.');
-          }
-        }
-      } else if (err.code === 4001) {
-        setWalletError('Network switch request was rejected in MetaMask.');
-      } else {
-        setWalletError(err.message || 'Failed to switch to Anvil Local network.');
-      }
-    }
-  }, []);
-
-  const initProviderAndSigner = useCallback(async (ethereum: NonNullable<typeof window.ethereum>, targetAccount?: string) => {
-    try {
-      const browserProvider = new BrowserProvider(ethereum);
-      const network = await browserProvider.getNetwork();
-      const currentChainId = Number(network.chainId);
-      setProvider(browserProvider);
-      setChainId(currentChainId);
-
-      let currentSigner: JsonRpcSigner | null = null;
-      try {
-        currentSigner = await browserProvider.getSigner();
-        setSigner(currentSigner);
-      } catch {
-        setSigner(null);
-      }
-
-      if (targetAccount) {
-        setAccount(getAddress(targetAccount));
-      } else if (currentSigner) {
-        const addr = await currentSigner.getAddress();
-        setAccount(getAddress(addr));
-      }
-    } catch (err: unknown) {
-      const msg = (err as Error)?.message || 'Failed to initialize wallet connection.';
-      setWalletError(msg);
-    }
-  }, []);
+    await switchToChain(ANVIL_CHAIN_ID);
+  }, [switchToChain]);
 
   const connectWallet = useCallback(async () => {
     if (!window.ethereum) {
@@ -209,7 +257,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       } else if (rpcErr.code === -32002) {
         setWalletError('MetaMask connection request already pending. Please open MetaMask.');
       } else {
-        setWalletError(rpcErr.message || 'Failed to connect MetaMask wallet.');
+        setWalletError(scrubProviderErrorMessage(err, 'Failed to connect MetaMask wallet.'));
       }
       disconnectWallet();
     } finally {
@@ -217,13 +265,11 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     }
   }, [disconnectWallet, initProviderAndSigner]);
 
-  // Initial silent connection check on mount (without prompting user)
   useEffect(() => {
     let isMounted = true;
 
     async function checkExistingConnection() {
       if (!window.ethereum) return;
-
       const wasConnected = localStorage.getItem(WALLET_CONNECTED_KEY) === 'true';
       if (!wasConnected) return;
 
@@ -243,30 +289,35 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     }
 
     checkExistingConnection();
-
     return () => {
       isMounted = false;
     };
   }, [disconnectWallet, initProviderAndSigner]);
 
-  // Listen to MetaMask EIP-1193 events
   useEffect(() => {
     const ethereum = window.ethereum;
     if (!ethereum || !ethereum.on || !ethereum.removeListener) return;
 
     const handleAccountsChanged = (accounts: unknown) => {
       const accs = accounts as string[];
-      if (!accs || accs.length === 0) {
+      const transition = resolveAccountsChangedState(accs, chainIdRef.current);
+      setWalletError(transition.walletError);
+      setWalletVerificationError(transition.walletVerificationError);
+      if (transition.shouldDisconnect) {
+        connectionSeqRef.current += 1;
         disconnectWallet();
-      } else {
-        initProviderAndSigner(ethereum, accs[0]);
+      } else if (transition.account) {
+        setAccount(transition.account);
+        void initProviderAndSigner(ethereum, transition.account);
       }
     };
 
     const handleChainChanged = (chainIdHex: unknown) => {
-      const newChainId = parseInt(chainIdHex as string, 16);
-      setChainId(newChainId);
-      initProviderAndSigner(ethereum);
+      const transition = resolveChainChangedState(String(chainIdHex), accountRef.current);
+      setChainId(transition.chainId);
+      setWalletError(transition.walletError);
+      setWalletVerificationError(transition.walletVerificationError);
+      void initProviderAndSigner(ethereum);
     };
 
     const handleDisconnect = () => {
@@ -284,75 +335,85 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     };
   }, [disconnectWallet, initProviderAndSigner]);
 
-  const verifyWalletOwnership = useCallback(async (): Promise<boolean> => {
-    if (!account || !signer) {
-      setWalletVerificationError('Please connect your MetaMask wallet first.');
-      return false;
-    }
-    if (chainId !== ANVIL_CHAIN_ID) {
-      setWalletVerificationError('Please switch to the Anvil Local network before verifying.');
-      return false;
-    }
-
-    setIsVerifyingWallet(true);
-    setWalletVerificationError(null);
-
-    try {
-      // Step A: Request challenge from backend
-      const challenge = await requestWalletChallenge(account);
-
-      // Verify account hasn't changed before signing
-      const currentSignerAddress = await signer.getAddress();
-      if (currentSignerAddress.toLowerCase() !== account.toLowerCase()) {
-        throw new Error('Active MetaMask account changed. Please try again.');
+  const verifyWalletOwnership = useCallback(
+    async (expectedChainId?: number): Promise<boolean> => {
+      if (!account || !signer) {
+        setWalletVerificationError('Please connect your MetaMask wallet first.');
+        return false;
+      }
+      const requiredChain = expectedChainId ?? chainId ?? defaultChainId;
+      if (!isSupportedChainId(chainId)) {
+        setWalletVerificationError(
+          `Unsupported network (${chainId ?? 'unknown'}). Please switch to Anvil Local (${ANVIL_CHAIN_ID}) or Ethereum Sepolia (${SEPOLIA_CHAIN_ID}) before verifying.`
+        );
+        return false;
+      }
+      if (chainId !== requiredChain) {
+        setWalletVerificationError(
+          `Active wallet network (${getNetworkDisplayName(chainId)}) does not match required network (${getNetworkDisplayName(requiredChain)}).`
+        );
+        return false;
       }
 
-      // Step B: Prompt user to sign EIP-4361 SIWE challenge in MetaMask
-      const signature = await signer.signMessage(challenge.message);
+      setIsVerifyingWallet(true);
+      setWalletVerificationError(null);
 
-      // Verify active account has not switched in MetaMask during user approval prompt (Fix 3)
-      const postSignerAddress = await signer.getAddress();
-      if (postSignerAddress.toLowerCase() !== account.toLowerCase()) {
-        throw new Error('Active MetaMask account changed during signing. Please try again.');
+      try {
+        const challenge = await requestWalletChallenge(account);
+
+        validateSiweChallengeMessage(challenge.message, account, requiredChain);
+
+        const currentSignerAddress = await signer.getAddress();
+        if (currentSignerAddress.toLowerCase() !== account.toLowerCase()) {
+          throw new Error('Active MetaMask account changed. Please try again.');
+        }
+
+        const signature = await signer.signMessage(challenge.message);
+
+        const postSignerAddress = await signer.getAddress();
+        if (postSignerAddress.toLowerCase() !== account.toLowerCase()) {
+          throw new Error('Active MetaMask account changed during signing. Please try again.');
+        }
+
+        const result = await verifyWalletSignature(challenge.message, signature);
+        if (result.user) {
+          setUser(result.user);
+        } else {
+          await refreshUser();
+        }
+        return true;
+      } catch (err: unknown) {
+        const rpcErr = err as { code?: number | string; message?: string; response?: { data?: { detail?: string } } };
+        let errorMsg = 'Failed to verify wallet ownership.';
+
+        if (rpcErr.code === 4001 || rpcErr.code === 'ACTION_REJECTED') {
+          errorMsg = 'Signature request was rejected in MetaMask.';
+        } else if (rpcErr.response?.data?.detail) {
+          errorMsg = rpcErr.response.data.detail;
+        } else if (rpcErr.message) {
+          errorMsg = scrubProviderErrorMessage(rpcErr, errorMsg);
+        }
+
+        setWalletVerificationError(errorMsg);
+        return false;
+      } finally {
+        setIsVerifyingWallet(false);
       }
-
-      // Step C: Submit signature to backend
-      const result = await verifyWalletSignature(challenge.message, signature);
-
-      // Step D: Update user profile in AuthContext
-      if (result.user) {
-        setUser(result.user);
-      } else {
-        await refreshUser();
-      }
-
-      return true;
-    } catch (err: unknown) {
-      const rpcErr = err as { code?: number | string; message?: string; response?: { data?: { detail?: string } } };
-      let errorMsg = 'Failed to verify wallet ownership.';
-
-      if (rpcErr.code === 4001 || rpcErr.code === 'ACTION_REJECTED') {
-        errorMsg = 'Signature request was rejected in MetaMask.';
-      } else if (rpcErr.response?.data?.detail) {
-        errorMsg = rpcErr.response.data.detail;
-      } else if (rpcErr.message) {
-        errorMsg = rpcErr.message;
-      }
-
-      setWalletVerificationError(errorMsg);
-      return false;
-    } finally {
-      setIsVerifyingWallet(false);
-    }
-  }, [account, chainId, signer, setUser, refreshUser]);
+    },
+    [account, chainId, defaultChainId, signer, setUser, refreshUser]
+  );
 
   return (
     <WalletContext.Provider
       value={{
         account,
         chainId,
+        defaultChainId,
+        supportedChainIds,
+        networkName,
         isConnected,
         isConnecting,
+        isSupportedNetwork,
         isCorrectNetwork,
         walletError,
         isMetaMaskInstalled,
@@ -360,7 +421,9 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         signer,
         connectWallet,
         disconnectWallet,
+        switchToChain,
         switchToAnvil,
+        isChainMatch,
         clearWalletError,
         formatAddress,
         isWalletVerified,
@@ -373,7 +436,6 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       {children}
     </WalletContext.Provider>
   );
-
 }
 
 export function useWallet(): WalletContextValue {

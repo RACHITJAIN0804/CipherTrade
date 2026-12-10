@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useWallet } from '../../context/WalletContext';
 import { useAuth } from '../../context/AuthContext';
+import { getNetworkDisplayName, getShortNetworkLabel } from '../../utils/wallet';
 
 interface WalletButtonProps {
   className?: string;
@@ -27,14 +28,17 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
   const {
     account,
     chainId,
+    defaultChainId,
+    supportedChainIds,
+    networkName,
     isConnected,
     isConnecting,
-    isCorrectNetwork,
+    isSupportedNetwork,
     walletError,
     isMetaMaskInstalled,
     connectWallet,
     disconnectWallet,
-    switchToAnvil,
+    switchToChain,
     clearWalletError,
     formatAddress,
     isWalletVerified,
@@ -49,8 +53,6 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
   const [switchingNetwork, setSwitchingNetwork] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-
-  // Close dropdown on outside click
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
@@ -76,16 +78,15 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
     }
   };
 
-  const handleSwitchNetwork = async () => {
+  const handleSwitchNetwork = async (targetChainId: number = defaultChainId) => {
     setSwitchingNetwork(true);
     try {
-      await switchToAnvil();
+      await switchToChain(targetChainId);
     } finally {
       setSwitchingNetwork(false);
     }
   };
 
-  // State 1: MetaMask not detected
   if (!isMetaMaskInstalled) {
     return (
       <div className={`relative inline-flex items-center ${className}`}>
@@ -103,7 +104,6 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
     );
   }
 
-  // State 2: Disconnected
   if (!isConnected) {
     return (
       <div className={`relative inline-flex flex-col items-end ${className}`}>
@@ -140,35 +140,31 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
     );
   }
 
-  // State 3: Connected (either on correct network or wrong network)
   return (
     <div className={`relative inline-flex items-center gap-2 ${className}`} ref={dropdownRef}>
-      {/* Wrong Network Warning Pill & Switch Button */}
-      {!isCorrectNetwork && (
+      {!isSupportedNetwork && (
         <button
-          onClick={handleSwitchNetwork}
+          onClick={() => handleSwitchNetwork(defaultChainId)}
           disabled={switchingNetwork}
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-amber-300 bg-amber-500/15 border border-amber-500/40 hover:bg-amber-500/25 transition-all shadow-sm"
-          title="Click to switch to Anvil Local (31337)"
+          title={`Click to switch to ${getNetworkDisplayName(defaultChainId)}`}
         >
           {switchingNetwork ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
           ) : (
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
           )}
-          <span>Switch to Anvil</span>
+          <span>Switch Network</span>
         </button>
       )}
 
-      {/* Correct Network Indicator Badge */}
-      {isCorrectNetwork && showNetworkBadge && (
+      {isSupportedNetwork && showNetworkBadge && (
         <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-emerald-300 bg-emerald-500/10 border border-emerald-500/30">
           <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-          <span>Anvil</span>
+          <span>{getShortNetworkLabel(chainId)}</span>
         </div>
       )}
 
-      {/* Account Address Pill (Toggles Dropdown) */}
       <button
         onClick={() => setDropdownOpen((prev) => !prev)}
         className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono font-medium text-slate-200 bg-slate-900/80 border border-slate-700/60 hover:bg-slate-800/80 hover:border-blue-500/40 transition-all shadow-sm"
@@ -194,8 +190,6 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
         />
       </button>
 
-
-      {/* Dropdown Card */}
       {dropdownOpen && (
         <div
           className="absolute top-full right-0 mt-2 z-50 w-80 rounded-xl p-4 shadow-2xl border"
@@ -205,7 +199,6 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
             boxShadow: '0 20px 40px rgba(0,0,0,0.6)',
           }}
         >
-          {/* Header */}
           <div className="flex items-center justify-between pb-3 mb-3 border-b border-slate-800">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-300">
               <Wallet className="w-4 h-4 text-blue-400" />
@@ -219,77 +212,64 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
             </button>
           </div>
 
-          {/* Full Address & Copy Button */}
           <div className="mb-3 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800/80">
-            <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">
-              Account Address
-            </div>
+            <div className="text-[10px] uppercase tracking-wider text-slate-500 mb-1">Account Address</div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-mono text-slate-200 truncate select-all">
-                {account}
-              </span>
+              <span className="text-xs font-mono text-slate-200 truncate select-all">{account}</span>
               <button
                 onClick={handleCopy}
                 className="p-1 rounded text-slate-400 hover:text-blue-300 hover:bg-blue-500/10 transition-colors"
                 title="Copy address"
               >
-                {copied ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
 
-          {/* Network Row */}
-          <div className="mb-4 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800/80">
-            <div className="flex items-center justify-between mb-1">
-              <span className="text-[10px] uppercase tracking-wider text-slate-500">
-                Network
-              </span>
-              <span className="text-[10px] font-mono text-slate-400">
-                Chain ID: {chainId ?? 'Unknown'}
-              </span>
+          {/* Network Row + Multi-Chain Switcher */}
+          <div className="mb-4 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800/80 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] uppercase tracking-wider text-slate-500">Network</span>
+              <span className="text-[10px] font-mono text-slate-400">Chain ID: {chainId ?? 'Unknown'}</span>
             </div>
 
-            {isCorrectNetwork ? (
+            {isSupportedNetwork ? (
               <div className="flex items-center gap-2 text-xs text-emerald-300">
                 <Radio className="w-3.5 h-3.5 text-emerald-400" />
-                <span className="font-medium">Anvil Local (31337)</span>
+                <span className="font-medium">{networkName}</span>
               </div>
             ) : (
-              <div className="flex flex-col gap-2">
-                <div className="flex items-center gap-1.5 text-xs text-amber-300">
-                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
-                  <span>Unsupported Network ({chainId})</span>
-                </div>
-                <button
-                  onClick={handleSwitchNetwork}
-                  disabled={switchingNetwork}
-                  className="w-full py-1.5 px-3 rounded-lg text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 disabled:opacity-50 transition-all flex items-center justify-center gap-1.5"
-                >
-                  {switchingNetwork ? (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  ) : (
-                    <Radio className="w-3 h-3" />
-                  )}
-                  <span>Switch to Anvil (31337)</span>
-                </button>
+              <div className="flex items-center gap-1.5 text-xs text-amber-300">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 flex-shrink-0" />
+                <span>Unsupported Network ({chainId})</span>
               </div>
             )}
+
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {supportedChainIds.map((cid) => (
+                <button
+                  key={cid}
+                  type="button"
+                  disabled={switchingNetwork || chainId === cid}
+                  onClick={() => handleSwitchNetwork(cid)}
+                  className={`flex-1 py-1 px-2 rounded text-[11px] font-medium transition-all border ${
+                    chainId === cid
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 cursor-default'
+                      : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-blue-500/50 hover:text-white'
+                  }`}
+                >
+                  {getShortNetworkLabel(cid)} ({cid})
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* SIWE Wallet Verification Status Box */}
           {user && (
             <div className="mb-4 p-2.5 rounded-lg bg-slate-950/70 border border-slate-800/80">
               <div className="flex items-center justify-between mb-1.5">
-                <span className="text-[10px] uppercase tracking-wider text-slate-500">
-                  Account Ownership
-                </span>
-                <span className="text-[10px] font-mono text-slate-400">
-                  EIP-4361 SIWE
-                </span>
+                <span className="text-[10px] uppercase tracking-wider text-slate-500">Account Ownership</span>
+                <span className="text-[10px] font-mono text-slate-400">EIP-4361 SIWE</span>
               </div>
 
               {isWalletVerified ? (
@@ -310,16 +290,14 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
                     Prove ownership of this address to link it to your account profile.
                   </p>
                   <button
-                    onClick={async () => {
-                      await verifyWalletOwnership();
-                    }}
-                    disabled={isVerifyingWallet || !isCorrectNetwork}
-                    className="w-full py-1.5 px-3 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 transition-all flex items-center justify-center gap-1.5 shadow-sm shadow-blue-500/20"
+                    onClick={() => verifyWalletOwnership()}
+                    disabled={isVerifyingWallet || !isSupportedNetwork}
+                    className="w-full py-1.5 px-3 rounded-lg text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center justify-center gap-1.5"
                   >
                     {isVerifyingWallet ? (
                       <>
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Sign SIWE in MetaMask...</span>
+                        <span>Verifying Signature...</span>
                       </>
                     ) : (
                       <>
@@ -329,11 +307,11 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
                     )}
                   </button>
                   {walletVerificationError && (
-                    <div className="text-[11px] text-red-300 bg-red-950/70 p-2 rounded border border-red-500/30 flex items-start justify-between gap-1">
-                      <span className="flex-1">{walletVerificationError}</span>
+                    <div className="p-2 rounded bg-red-950/60 border border-red-500/30 text-red-200 text-[11px] flex items-start justify-between gap-1.5">
+                      <span className="flex-1 leading-snug">{walletVerificationError}</span>
                       <button
                         onClick={clearWalletVerificationError}
-                        className="text-red-400 hover:text-white p-0.5 rounded"
+                        className="text-red-400 hover:text-white shrink-0"
                       >
                         <X className="w-3 h-3" />
                       </button>
@@ -344,30 +322,15 @@ export function WalletButton({ className = '', showNetworkBadge = true }: Wallet
             </div>
           )}
 
-          {/* Disconnect Action */}
-
           <button
             onClick={() => {
               disconnectWallet();
               setDropdownOpen(false);
             }}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-red-400 hover:text-red-300 bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 transition-all"
+            className="w-full py-2 px-3 rounded-lg text-xs font-medium text-red-300 bg-red-500/10 border border-red-500/20 hover:bg-red-500/20 hover:text-red-200 transition-all flex items-center justify-center gap-1.5"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Disconnect Wallet</span>
-          </button>
-        </div>
-      )}
-
-      {/* Floating error notification */}
-      {walletError && (
-        <div className="absolute top-full mt-2 right-0 z-50 w-72 p-2.5 rounded-lg bg-red-950/90 border border-red-500/40 text-red-200 text-xs shadow-xl backdrop-blur-md flex items-start justify-between gap-2">
-          <span className="flex-1 leading-relaxed">{walletError}</span>
-          <button
-            onClick={clearWalletError}
-            className="text-red-400 hover:text-white p-0.5 rounded transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}

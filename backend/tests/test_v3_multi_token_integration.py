@@ -523,7 +523,8 @@ async def test_15_v3_consent_challenge_includes_16_fields_with_correct_types(db_
 
     assert msg["agreementVersion"] == 1
     assert msg["token"] == TEST_USDC_CONTRACT
-    assert msg["amount"] == 25000000
+    assert msg["amount"] == "25000000"
+    assert int(msg["amount"]) == 25000000
     assert msg["feeBps"] == 250
     assert msg["treasury"] == TEST_TREASURY
 
@@ -716,7 +717,8 @@ async def test_20_funding_payload_returns_commercial_agreement_v3_payload_for_v3
     assert payload_resp.contract_version == "v3"
     assert isinstance(payload_resp.commercial_agreement, CommercialAgreementV3Payload)
     assert payload_resp.commercial_agreement.token == TEST_USDC_CONTRACT
-    assert payload_resp.commercial_agreement.amount == 25000000
+    assert payload_resp.commercial_agreement.amount == "25000000"
+    assert int(payload_resp.commercial_agreement.amount) == 25000000
     assert payload_resp.commercial_agreement.fee_bps == 250
 
 

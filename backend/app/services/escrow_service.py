@@ -26,22 +26,40 @@ import uuid
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from web3 import Web3
 
 from app.config import get_settings
 from app.core.blockchain import (
+    SUPPORTED_CHAIN_IDS,
     get_escrow_contract,
     get_escrow_v2_contract,
     get_escrow_v3_contract,
     get_web3,
     load_contract_abi,
     load_v3_contract_abi,
+    resolve_rpc_url_for_chain,
+    resolve_v1_contract_address,
+    resolve_v2_contract_address,
+    resolve_v3_platform_fee_bps,
+    resolve_v3_treasury_address,
+    sanitize_rpc_url,
+    scrub_rpc_secrets,
+    verify_v3_onchain_treasury_and_fee_parity,
 )
 from app.core.token_conversion import from_base_units, to_base_units
-from app.core.token_registry import ETH_SENTINEL_ADDRESS, get_token_registry
+from app.core.token_registry import (
+    CHAIN_ID_ANVIL,
+    CHAIN_ID_SEPOLIA,
+    ETH_SENTINEL_ADDRESS,
+    TokenConfigurationError,
+    TokenRegistryError,
+    TokenType,
+    UnsupportedChainError,
+    get_token_registry,
+)
 from app.models.models import EscrowDeal, EscrowState, Offer, OfferStatus, Requirement, User
 from app.schemas.escrow import EscrowDealCreate
 from app.services import agreement_service
@@ -65,6 +83,7 @@ def resolve_contract_version(
     currency: str,
     explicit_version: Optional[str] = None,
     deal_version: Optional[str] = None,
+    chain_id: Optional[int] = None,
 ) -> str:
     """
     Authoritatively resolve contract version (v1, v2, v3) for CipherTrade deals.
@@ -74,8 +93,8 @@ def resolve_contract_version(
       2. Explicit operator/caller intent: If explicit_version is 'v1' or 'v2', preserve it.
       3. Multi-token asset requirement: All non-ETH (ERC-20) deals strictly require V3.
       4. Explicit V3 selection: If explicit_version is 'v3', route to V3.
-      5. Configured V3 deployment: If escrow_v3_contract_address is set, new unversioned ETH deals route to V3.
-      6. Configured V2 deployment: If escrow_v2_contract_address is set, route to V2.
+      5. Configured V3 deployment: If V3 is configured on resolved chain_id, new unversioned ETH deals route to V3.
+      6. Configured V2 deployment: If V2 is configured on resolved chain_id, route to V2.
       7. Default fallback: V1.
     """
     if deal_version:
@@ -93,15 +112,198 @@ def resolve_contract_version(
         return "v3"
 
     settings = get_settings()
-    has_v3 = bool(
-        getattr(settings, "escrow_v3_contract_address", None)
-        or getattr(settings, "anvil_escrow_v3_contract_address", None)
-    )
+    resolved_chain_id = int(chain_id if chain_id is not None else getattr(settings, "chain_id", CHAIN_ID_ANVIL))
+    if resolved_chain_id not in SUPPORTED_CHAIN_IDS:
+        raise UnsupportedChainError(f"Unsupported chain_id: {resolved_chain_id}")
+
+    if resolved_chain_id == CHAIN_ID_SEPOLIA:
+        has_v3 = bool(getattr(settings, "sepolia_escrow_v3_contract_address", None))
+    elif resolved_chain_id == CHAIN_ID_ANVIL:
+        has_v3 = bool(
+            getattr(settings, "escrow_v3_contract_address", None)
+            or getattr(settings, "anvil_escrow_v3_contract_address", None)
+        )
+    else:
+        has_v3 = False
     if has_v3:
         return "v3"
-    elif getattr(settings, "escrow_v2_contract_address", None):
+
+    try:
+        has_v2 = bool(resolve_v2_contract_address(resolved_chain_id, settings))
+    except ValueError as exc:
+        msg = str(exc)
+        if "Conflicting" in msg or "local Anvil V2 default" in msg or "Unsupported" in msg:
+            raise
+        # Preserve downstream HTTP 503 reporting when a malformed single-field V2 address is configured
+        has_v2 = True
+
+    if has_v2:
         return "v2"
     return "v1"
+
+
+def _resolve_deal_chain_id(deal: EscrowDeal, settings: Any, offer: Optional[Offer] = None) -> int:
+    """
+    Determine the authoritative chain_id for a persisted EscrowDeal.
+
+    - When `deal.chain_id` is persisted, validate against SUPPORTED_CHAIN_IDS and use it strictly
+      (never silently override with `settings.chain_id`).
+    - When `deal.chain_id` is None:
+      * Legacy V1/V2 deals safely fall back to `settings.chain_id` (validated).
+      * V3 / non-ETH deals fail closed on Sepolia (`settings.chain_id == 11155111`) or whenever
+        persisted deal metadata indicates Sepolia (Sepolia V3 contract or official Sepolia USDC),
+        never reinterpreting a Sepolia deal as Anvil. Only legacy/local-dev V3 deals with
+        `settings.chain_id == 31337` and non-Sepolia addresses safely fall back to `31337`.
+    """
+    raw_cid = getattr(deal, "chain_id", None)
+    is_v3_deal = (getattr(deal, "contract_version", None) or "").lower() == "v3" or (
+        (getattr(deal, "token_symbol", None) or "ETH").strip().upper() != "ETH"
+    )
+    if raw_cid is None:
+        if not is_v3_deal:
+            offer_obj = offer
+            if offer_obj is None:
+                insp = sa_inspect(deal, raiseerr=False)
+                if insp is None or "offer" not in insp.unloaded:
+                    offer_obj = getattr(deal, "offer", None)
+            raw_offer_cid = getattr(offer_obj, "chain_id", None) if offer_obj is not None else None
+            if raw_offer_cid is not None:
+                try:
+                    offer_cid = int(raw_offer_cid)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid offer chain_id '{raw_offer_cid}'.") from exc
+                if offer_cid not in SUPPORTED_CHAIN_IDS:
+                    raise UnsupportedChainError(f"Unsupported offer chain_id: {offer_cid}")
+                return offer_cid
+
+        fallback_cid = int(getattr(settings, "chain_id", CHAIN_ID_ANVIL))
+        if fallback_cid not in SUPPORTED_CHAIN_IDS:
+            raise UnsupportedChainError(f"Unsupported deal chain_id: {fallback_cid}")
+
+        if is_v3_deal:
+            if fallback_cid != CHAIN_ID_ANVIL:
+                raise ValueError(f"Persisted V3 deal '{deal.id}' is missing chain_id.")
+            offer_obj = offer
+            if offer_obj is None:
+                insp = sa_inspect(deal, raiseerr=False)
+                if insp is None or "offer" not in insp.unloaded:
+                    offer_obj = getattr(deal, "offer", None)
+            if offer_obj is not None and getattr(offer_obj, "chain_id", None) == CHAIN_ID_SEPOLIA:
+                raise ValueError(
+                    f"Persisted V3 deal '{deal.id}' references Sepolia offer {offer_obj.id} "
+                    "but is missing chain_id."
+                )
+            # Guard against silently reinterpreting an unchained Sepolia V3 deal as Anvil
+            sep_v3 = getattr(settings, "sepolia_escrow_v3_contract_address", None)
+            anvil_v3 = getattr(settings, "escrow_v3_contract_address", None) or getattr(
+                settings, "anvil_escrow_v3_contract_address", None
+            )
+            deal_contract = getattr(deal, "contract_address", None)
+            if (
+                deal_contract
+                and sep_v3
+                and Web3.is_address(deal_contract)
+                and Web3.is_address(sep_v3)
+                and Web3.to_checksum_address(deal_contract) == Web3.to_checksum_address(sep_v3)
+                and (
+                    not anvil_v3
+                    or not Web3.is_address(anvil_v3)
+                    or Web3.to_checksum_address(anvil_v3) != Web3.to_checksum_address(sep_v3)
+                )
+            ):
+                raise ValueError(
+                    f"Persisted V3 deal '{deal.id}' references Sepolia V3 contract {deal_contract} "
+                    "but is missing chain_id."
+                )
+            from app.core.token_registry import SEPOLIA_USDC_OFFICIAL
+
+            deal_token = getattr(deal, "token_address", None)
+            if (
+                deal_token
+                and Web3.is_address(deal_token)
+                and Web3.to_checksum_address(deal_token) == Web3.to_checksum_address(SEPOLIA_USDC_OFFICIAL)
+            ):
+                raise ValueError(
+                    f"Persisted V3 deal '{deal.id}' references Sepolia USDC {deal_token} "
+                    "but is missing chain_id."
+                )
+        return fallback_cid
+
+    try:
+        cid = int(raw_cid)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid deal chain_id '{raw_cid}'.") from exc
+
+    if cid not in SUPPORTED_CHAIN_IDS:
+        raise UnsupportedChainError(f"Unsupported deal chain_id: {cid}")
+    return cid
+
+
+def _get_web3_for_chain(chain_id: int, settings: Any) -> Web3:
+    """Connect to the RPC endpoint configured for `chain_id`, preserving no-arg mock compatibility when unchanged."""
+    target_rpc = resolve_rpc_url_for_chain(chain_id, settings)
+    default_rpc = str(getattr(settings, "web3_rpc_url", "") or "").strip()
+    if target_rpc == default_rpc:
+        return get_web3()
+    return get_web3(rpc_url=target_rpc)
+
+
+def _resolve_v3_address_strict(
+    chain_id: int,
+    *,
+    allow_unconfigured_local: bool = False,
+) -> Optional[str]:
+    """
+    Resolve V3 escrow contract address strictly via TokenRegistry for `chain_id`.
+
+    On Sepolia (11155111), NEVER swallows errors or falls back to generic/Anvil addresses.
+    On Anvil (31337), returns None only when `allow_unconfigured_local=True` and
+    TokenRegistry reports TokenConfigurationError (preserving V1/V2-only local setups).
+    """
+    cid = int(chain_id)
+    try:
+        registry = get_token_registry()
+        return registry.get_v3_contract_address(cid)
+    except TokenConfigurationError:
+        if cid == CHAIN_ID_ANVIL and allow_unconfigured_local:
+            return None
+        raise
+    except (UnsupportedChainError, TokenRegistryError):
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"TokenRegistry failed while resolving V3 contract address for chain_id {cid}: {scrub_rpc_secrets(str(exc))}"
+        ) from exc
+
+
+def _resolve_and_verify_v3_deal_params(
+    chain_id: int,
+    currency: str,
+    settings: Any,
+) -> tuple[Any, str, int, str]:
+    """
+    Authoritatively resolve verified token metadata, V3 contract address, fee_bps,
+    and treasury address for V3 deal creation, enforcing live on-chain parity on Sepolia.
+    """
+    registry = get_token_registry()
+    meta = registry.ensure_verified_for_funding(chain_id, currency)
+    v3_contract_address = _resolve_v3_address_strict(chain_id, allow_unconfigured_local=False)
+    if not v3_contract_address or not Web3.is_address(v3_contract_address):
+        raise ValueError(f"Invalid or missing V3 contract address for chain {chain_id}")
+    v3_chk = Web3.to_checksum_address(v3_contract_address)
+
+    fee_bps = resolve_v3_platform_fee_bps(settings)
+    treasury_address = resolve_v3_treasury_address(chain_id, settings)
+
+    if int(chain_id) == CHAIN_ID_SEPOLIA:
+        verify_v3_onchain_treasury_and_fee_parity(
+            chain_id=chain_id,
+            v3_contract_address=v3_chk,
+            expected_treasury=treasury_address,
+            expected_fee_bps=fee_bps,
+        )
+
+    return meta, v3_chk, fee_bps, treasury_address
 
 
 def _matches_postgres_unique_constraint(
@@ -296,20 +498,15 @@ async def get_or_create_draft_deal(
     contract_version = resolve_contract_version(
         currency=currency,
         explicit_version=explicit_version or getattr(offer, "contract_version", None),
+        chain_id=chain_id,
     )
     is_v3 = (contract_version == "v3")
 
     # Resolve token metadata authoritatively
-    registry = get_token_registry()
     if is_v3:
-        meta = registry.ensure_verified_for_funding(chain_id, currency)
-        raw_v3_contract_address = registry.get_v3_contract_address(chain_id)
-        if not raw_v3_contract_address or not Web3.is_address(raw_v3_contract_address):
-            raise ValueError(f"Invalid or missing V3 contract address for chain {chain_id}")
-        v3_contract_address = Web3.to_checksum_address(raw_v3_contract_address)
-        fee_bps = int(getattr(settings, "platform_fee_bps", 250))
-        raw_treasury = getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
-        treasury_address = Web3.to_checksum_address(raw_treasury)
+        meta, v3_contract_address, fee_bps, treasury_address = _resolve_and_verify_v3_deal_params(
+            chain_id, currency, settings
+        )
         decimals = meta.decimals
         token_address = meta.token_address
     else:
@@ -515,17 +712,15 @@ async def create_escrow_deal_record(
     contract_version = resolve_contract_version(
         currency=currency,
         explicit_version=getattr(data, "contract_version", None) or getattr(offer, "contract_version", None),
+        chain_id=chain_id,
     )
     is_v3 = (contract_version == "v3")
 
     # Token metadata resolution and funding authorization
-    registry = get_token_registry()
     if is_v3:
-        meta = registry.ensure_verified_for_funding(chain_id, currency)
-        v3_contract_address = registry.get_v3_contract_address(chain_id)
-        fee_bps = int(getattr(settings, "platform_fee_bps", 250))
-        raw_treasury = getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
-        treasury_address = Web3.to_checksum_address(raw_treasury)
+        meta, v3_contract_address, fee_bps, treasury_address = _resolve_and_verify_v3_deal_params(
+            chain_id, currency, settings
+        )
         decimals = meta.decimals
         token_address = meta.token_address
     else:
@@ -665,6 +860,18 @@ async def create_escrow_deal_record(
     return deal
 
 
+async def _load_deal_offer_for_chain_resolution(db: AsyncSession, deal: EscrowDeal) -> Optional[Offer]:
+    """Return deal.offer when already loaded or fetch Offer safely when deal.chain_id is missing."""
+    if getattr(deal, "chain_id", None) is not None:
+        return None
+    insp = sa_inspect(deal, raiseerr=False)
+    if insp is None or "offer" not in insp.unloaded:
+        return getattr(deal, "offer", None)
+    if getattr(deal, "offer_id", None) is not None and db is not None and hasattr(db, "execute"):
+        return (await db.execute(select(Offer).where(Offer.id == deal.offer_id))).scalar_one_or_none()
+    return None
+
+
 async def verify_funding_transaction(
     db: AsyncSession,
     deal: EscrowDeal,
@@ -677,12 +884,20 @@ async def verify_funding_transaction(
     Performs full independent verification against the Ethereum node.
     """
     settings = get_settings()
+    resolved_offer = await _load_deal_offer_for_chain_resolution(db, deal)
+    effective_chain_id = _resolve_deal_chain_id(deal, settings, offer=resolved_offer)
 
-    if not (settings.escrow_contract_address or settings.escrow_v2_contract_address or settings.escrow_v3_contract_address or getattr(settings, "anvil_escrow_v3_contract_address", None)):
-        raise ValueError(
-            "Blockchain verification is not configured. "
-            "Set ESCROW_CONTRACT_ADDRESS in environment."
-        )
+    if effective_chain_id == CHAIN_ID_SEPOLIA:
+        _resolve_v3_address_strict(CHAIN_ID_SEPOLIA, allow_unconfigured_local=False)
+    else:
+        v1_cfg = resolve_v1_contract_address(effective_chain_id, settings)
+        v2_cfg = resolve_v2_contract_address(effective_chain_id, settings)
+        v3_cfg = _resolve_v3_address_strict(effective_chain_id, allow_unconfigured_local=True)
+        if not (v1_cfg or v2_cfg or v3_cfg):
+            raise ValueError(
+                "Blockchain verification is not configured. "
+                "Set ESCROW_CONTRACT_ADDRESS in environment."
+            )
 
     # 1. Validate transaction hash format
     if not isinstance(tx_hash, str) or not TX_HASH_REGEX.match(tx_hash):
@@ -719,19 +934,23 @@ async def verify_funding_transaction(
     if existing_deal:
         raise ConflictError(f"Transaction hash is already associated with another escrow deal ({existing_deal.id}).")
 
-    # 5. Connect to blockchain RPC
-    w3 = get_web3()
-    if not w3.is_connected():
+    # 5. Connect to blockchain RPC for deal's authoritative chain
+    w3 = _get_web3_for_chain(effective_chain_id, settings)
+    try:
+        connected = bool(w3.is_connected())
+    except Exception as exc:
+        raise ValueError(f"Unable to connect to blockchain RPC node: {scrub_rpc_secrets(str(exc))}") from exc
+    if not connected:
         raise ValueError("Unable to connect to blockchain RPC node.")
 
-    # 6. Verify chain ID
+    # 6. Verify chain ID matches persisted deal chain ID
     try:
         current_chain_id = w3.eth.chain_id
     except Exception as exc:
-        raise ValueError(f"Failed to query chain ID from RPC: {exc}")
+        raise ValueError(f"Failed to query chain ID from RPC: {scrub_rpc_secrets(str(exc))}") from exc
 
-    if current_chain_id != settings.chain_id:
-        raise ValueError(f"Chain ID mismatch. Expected {settings.chain_id}, got {current_chain_id}.")
+    if current_chain_id != effective_chain_id:
+        raise ValueError(f"Chain ID mismatch. Expected {effective_chain_id}, got {current_chain_id}.")
 
     # 7. Fetch transaction and receipt
     try:
@@ -743,8 +962,8 @@ async def verify_funding_transaction(
         raise ValueError("Transaction is still pending and has not been mined yet.")
 
     tx_chain_id = tx.get("chainId") if isinstance(tx, dict) or hasattr(tx, "get") else None
-    if isinstance(tx_chain_id, int) and tx_chain_id != settings.chain_id:
-        raise ValueError(f"Transaction chain ID mismatch. Expected {settings.chain_id}, got {tx_chain_id}.")
+    if isinstance(tx_chain_id, int) and tx_chain_id != effective_chain_id:
+        raise ValueError(f"Transaction chain ID mismatch. Expected {effective_chain_id}, got {tx_chain_id}.")
 
     try:
         receipt = w3.eth.get_transaction_receipt(clean_tx_hash)
@@ -759,16 +978,13 @@ async def verify_funding_transaction(
     if receipt_status != 1:
         raise ValueError("Transaction failed on chain (status 0).")
 
-    # 9. Verify destination contract address
-    v1_address = Web3.to_checksum_address(settings.escrow_contract_address) if settings.escrow_contract_address else None
-    v2_address = Web3.to_checksum_address(settings.escrow_v2_contract_address) if settings.escrow_v2_contract_address else None
-    v3_address = None
-    try:
-        registry = get_token_registry()
-        v3_address = registry.get_v3_contract_address(settings.chain_id)
-    except Exception:
-        if getattr(settings, "escrow_v3_contract_address", None):
-            v3_address = Web3.to_checksum_address(settings.escrow_v3_contract_address)
+    # 9. Verify destination contract address on deal's chain
+    v1_address = resolve_v1_contract_address(effective_chain_id, settings)
+    v2_address = resolve_v2_contract_address(effective_chain_id, settings)
+    v3_address = _resolve_v3_address_strict(
+        effective_chain_id,
+        allow_unconfigured_local=(effective_chain_id == CHAIN_ID_ANVIL and deal.contract_version != "v3"),
+    )
 
     tx_to = tx.get("to") if isinstance(tx, dict) or hasattr(tx, "get") else getattr(tx, "to", None)
     if not tx_to:
@@ -782,15 +998,26 @@ async def verify_funding_transaction(
         contract_address = v3_address
         contract_version = "v3"
     elif v2_address and tx_to_checksum == v2_address:
+        if deal.contract_version == "v3":
+            raise ValueError("V3 deal cannot be verified against a V2 contract address.")
         is_v2 = True
         contract_address = v2_address
         contract_version = "v2"
     elif v1_address and tx_to_checksum == v1_address:
+        if deal.contract_version == "v3":
+            raise ValueError("V3 deal cannot be verified against a V1 contract address.")
         is_v2 = False
         contract_address = v1_address
         contract_version = "v1"
     else:
         raise ValueError("Transaction destination does not match any configured escrow contract address.")
+
+    if is_v3 and deal.contract_address:
+        if Web3.to_checksum_address(deal.contract_address) != contract_address:
+            raise ValueError(
+                f"Persisted V3 contract address ({deal.contract_address}) does not match configured "
+                f"chain {effective_chain_id} V3 contract ({contract_address})."
+            )
 
     # Also verify receipt destination contract address if present
     receipt_to = receipt.get("to") if isinstance(receipt, dict) or hasattr(receipt, "get") else getattr(receipt, "to", None)
@@ -807,18 +1034,18 @@ async def verify_funding_transaction(
 
     # 11. Decode DealFunded event
     if is_v3:
-        contract = get_escrow_v3_contract(w3, contract_address)
+        contract = get_escrow_v3_contract(w3, contract_address, chain_id=effective_chain_id)
     elif is_v2:
-        contract = get_escrow_v2_contract(w3)
+        contract = get_escrow_v2_contract(w3, chain_id=effective_chain_id)
     else:
-        contract = get_escrow_contract(w3)
+        contract = get_escrow_contract(w3, chain_id=effective_chain_id)
     if contract is None:
         raise ValueError("Escrow contract could not be loaded or ABI artifact is missing.")
 
     try:
         events = contract.events.DealFunded().process_receipt(receipt)
     except Exception as exc:
-        raise ValueError(f"Failed to decode events from receipt: {exc}")
+        raise ValueError(f"Failed to decode events from receipt: {scrub_rpc_secrets(str(exc))}") from exc
 
     if not events:
         raise ValueError("No DealFunded event emitted in this transaction.")
@@ -958,6 +1185,12 @@ async def verify_funding_transaction(
     event_hash_hex = ("0x" + raw_event_hash.hex()) if isinstance(raw_event_hash, (bytes, bytearray)) else str(raw_event_hash)
 
     if is_v3:
+        eff_fee_bps = int(deal.fee_bps) if deal.fee_bps is not None else resolve_v3_platform_fee_bps(settings)
+        eff_treasury = (
+            Web3.to_checksum_address(deal.treasury_address)
+            if deal.treasury_address
+            else resolve_v3_treasury_address(effective_chain_id, settings)
+        )
         # Re-calculate authoritative V3 canonical agreement hash from database records
         expected_hash = agreement_service.hash_v3_agreement_terms(
             deal_id=str(deal.id),
@@ -968,8 +1201,8 @@ async def verify_funding_transaction(
             seller_address=event_seller,
             token_address=deal.token_address or ETH_SENTINEL_ADDRESS,
             amount_base_units=int(deal.amount_base_units),
-            fee_bps=int(deal.fee_bps if deal.fee_bps is not None else getattr(settings, "platform_fee_bps", 250)),
-            treasury_address=deal.treasury_address or getattr(settings, "treasury_address", None),
+            fee_bps=eff_fee_bps,
+            treasury_address=eff_treasury,
             delivery_deadline=int(deal.deadline_ts),
         ).lower()
         if deal.agreement_hash and deal.agreement_hash.lower() != expected_hash:
@@ -1172,27 +1405,30 @@ async def sync_deal_state(
         raise ValueError("Deal is not linked to an on-chain deal ID.")
 
     settings = get_settings()
-    w3 = get_web3()
-    if not w3.is_connected():
+    resolved_offer = await _load_deal_offer_for_chain_resolution(db, deal)
+    effective_chain_id = _resolve_deal_chain_id(deal, settings, offer=resolved_offer)
+    w3 = _get_web3_for_chain(effective_chain_id, settings)
+    try:
+        connected = bool(w3.is_connected())
+    except Exception as exc:
+        raise ValueError(f"Unable to connect to blockchain RPC node: {scrub_rpc_secrets(str(exc))}") from exc
+    if not connected:
         raise ValueError("Unable to connect to blockchain RPC node.")
 
     try:
         current_chain_id = w3.eth.chain_id
     except Exception as exc:
-        raise ValueError(f"Failed to query chain ID from RPC: {exc}")
+        raise ValueError(f"Failed to query chain ID from RPC: {scrub_rpc_secrets(str(exc))}") from exc
 
-    if current_chain_id != settings.chain_id:
-        raise ValueError(f"Chain ID mismatch. Expected {settings.chain_id}, got {current_chain_id}.")
+    if current_chain_id != effective_chain_id:
+        raise ValueError(f"Chain ID mismatch. Expected {effective_chain_id}, got {current_chain_id}.")
 
-    v1_address = Web3.to_checksum_address(settings.escrow_contract_address) if settings.escrow_contract_address else None
-    v2_address = Web3.to_checksum_address(settings.escrow_v2_contract_address) if settings.escrow_v2_contract_address else None
-    v3_address = None
-    try:
-        registry = get_token_registry()
-        v3_address = registry.get_v3_contract_address(settings.chain_id)
-    except Exception:
-        if getattr(settings, "escrow_v3_contract_address", None):
-            v3_address = Web3.to_checksum_address(settings.escrow_v3_contract_address)
+    v1_address = resolve_v1_contract_address(effective_chain_id, settings)
+    v2_address = resolve_v2_contract_address(effective_chain_id, settings)
+    v3_address = _resolve_v3_address_strict(
+        effective_chain_id,
+        allow_unconfigured_local=(effective_chain_id == CHAIN_ID_ANVIL and deal.contract_version != "v3"),
+    )
 
     contract_version = deal.contract_version
     contract_address = Web3.to_checksum_address(deal.contract_address) if deal.contract_address else None
@@ -1203,7 +1439,7 @@ async def sync_deal_state(
             try:
                 tx = w3.eth.get_transaction(deal.fund_tx_hash)
             except Exception as exc:
-                raise ValueError(f"Failed to query historical funding transaction: {exc}")
+                raise ValueError(f"Failed to query historical funding transaction: {scrub_rpc_secrets(str(exc))}") from exc
             if not tx:
                 raise ValueError("Historical funding transaction not found on chain.")
             tx_to = tx.get("to") if isinstance(tx, dict) or hasattr(tx, "get") else getattr(tx, "to", None)
@@ -1236,7 +1472,7 @@ async def sync_deal_state(
             raise ValueError("V3 escrow contract is not configured in backend settings.")
         if contract_address != v3_address:
             raise ValueError(f"Persisted contract address ({contract_address}) does not match configured V3 address ({v3_address}).")
-        contract = get_escrow_v3_contract(w3, contract_address)
+        contract = get_escrow_v3_contract(w3, contract_address, chain_id=effective_chain_id)
         if contract is None:
             raise ValueError("V3 escrow contract could not be loaded or ABI artifact is missing.")
     elif contract_version == "v2":
@@ -1244,7 +1480,7 @@ async def sync_deal_state(
             raise ValueError("V2 escrow contract is not configured in backend settings.")
         if contract_address != v2_address:
             raise ValueError(f"Persisted contract address ({contract_address}) does not match configured V2 address ({v2_address}).")
-        contract = get_escrow_v2_contract(w3)
+        contract = get_escrow_v2_contract(w3, chain_id=effective_chain_id)
         if contract is None:
             raise ValueError("V2 escrow contract could not be loaded or ABI artifact is missing.")
     elif contract_version == "v1":
@@ -1252,7 +1488,7 @@ async def sync_deal_state(
             raise ValueError("V1 escrow contract is not configured in backend settings.")
         if contract_address != v1_address:
             raise ValueError(f"Persisted contract address ({contract_address}) does not match configured V1 address ({v1_address}).")
-        contract = get_escrow_contract(w3)
+        contract = get_escrow_contract(w3, chain_id=effective_chain_id)
         if contract is None:
             raise ValueError("V1 escrow contract could not be loaded or ABI artifact is missing.")
     else:
@@ -1262,7 +1498,7 @@ async def sync_deal_state(
     try:
         on_chain_raw = contract.functions.getDeal(deal.chain_deal_id).call()
     except Exception as exc:
-        raise ValueError(f"Failed to read deal from contract getDeal(): {exc}")
+        raise ValueError(f"Failed to read deal from contract getDeal(): {scrub_rpc_secrets(str(exc))}") from exc
 
     if contract_version == "v3":
         # V3 Deal struct: (dealUuidHash, buyer, seller, token, amount, feeBps, treasury, deadline, state, fundsWithdrawn, agreementHash)
@@ -1339,8 +1575,12 @@ async def sync_deal_state(
 
 
 def get_contract_info() -> dict:
-    """Return publicly safe contract metadata for the frontend."""
+    """Return publicly safe, chain-separated contract metadata for the frontend."""
     settings = get_settings()
+    resolved_chain_id = int(settings.chain_id)
+    if resolved_chain_id not in SUPPORTED_CHAIN_IDS:
+        raise UnsupportedChainError(f"Unsupported chain_id: {resolved_chain_id}")
+
     abi = _load_abi()
     v3_abi = None
     try:
@@ -1348,21 +1588,111 @@ def get_contract_info() -> dict:
     except Exception:
         pass
 
-    v3_address = None
-    try:
-        registry = get_token_registry()
-        v3_address = registry.get_v3_contract_address(settings.chain_id)
-    except Exception:
-        if getattr(settings, "escrow_v3_contract_address", None):
-            v3_address = Web3.to_checksum_address(settings.escrow_v3_contract_address)
+    v1_address = resolve_v1_contract_address(resolved_chain_id, settings)
+    v2_address = resolve_v2_contract_address(resolved_chain_id, settings)
+    v3_address = _resolve_v3_address_strict(
+        resolved_chain_id,
+        allow_unconfigured_local=(resolved_chain_id == CHAIN_ID_ANVIL),
+    )
+    safe_rpc_url = sanitize_rpc_url(resolve_rpc_url_for_chain(resolved_chain_id, settings))
 
     return {
-        "address": settings.escrow_contract_address or None,
-        "v2_address": settings.escrow_v2_contract_address or None,
+        "address": v1_address,
+        "v2_address": v2_address,
         "v3_address": v3_address,
-        "rpc_url": settings.web3_rpc_url,
-        "chain_id": settings.chain_id,
+        "rpc_url": safe_rpc_url,
+        "chain_id": resolved_chain_id,
         "abi": abi,
         "v3_abi": v3_abi,
-        "configured": bool((settings.escrow_contract_address or v3_address) and (abi or v3_abi)),
+        "configured": bool((v1_address or v2_address or v3_address) and (abi or v3_abi)),
+    }
+
+
+def get_tokens_for_chain(chain_id: Optional[int] = None) -> dict:
+    """
+    Return authoritative, chain-scoped token registry metadata for the requested
+    or configured chain_id. Fails closed on unsupported chains or missing/invalid
+    registry or V3 configuration, and scrubs secrets from diagnostic strings.
+    """
+    settings = get_settings()
+    raw_chain_id = chain_id if chain_id is not None else getattr(settings, "chain_id", None)
+    if raw_chain_id is None or isinstance(raw_chain_id, bool):
+        raise UnsupportedChainError("Chain ID is not configured or invalid.")
+    try:
+        resolved_chain_id = int(raw_chain_id)
+    except (TypeError, ValueError) as exc:
+        raise UnsupportedChainError(f"Invalid chain_id: {raw_chain_id!r}") from exc
+
+    if resolved_chain_id not in SUPPORTED_CHAIN_IDS:
+        raise UnsupportedChainError(
+            f"Unsupported chain_id: {resolved_chain_id}. Supported chains: {sorted(list(SUPPORTED_CHAIN_IDS))}"
+        )
+
+    registry = get_token_registry()
+
+    if resolved_chain_id == CHAIN_ID_ANVIL:
+        raw_anvil_v3 = getattr(registry.settings, "escrow_v3_contract_address", None) or getattr(
+            registry.settings, "anvil_escrow_v3_contract_address", None
+        )
+        has_explicit_v3 = bool(raw_anvil_v3 and str(raw_anvil_v3).strip())
+        v3_address = _resolve_v3_address_strict(
+            resolved_chain_id,
+            allow_unconfigured_local=(not has_explicit_v3),
+        )
+    else:
+        v3_address = _resolve_v3_address_strict(
+            resolved_chain_id,
+            allow_unconfigured_local=False,
+        )
+
+    tokens = registry.get_all_tokens(resolved_chain_id)
+    if not tokens:
+        raise TokenConfigurationError(
+            f"Token registry has no configured tokens for chain_id {resolved_chain_id}."
+        )
+    registry.validate_chain_tokens(tokens, resolved_chain_id)
+
+    serialized_tokens: list[dict[str, Any]] = []
+    for meta in tokens:
+        is_native = meta.token_type == TokenType.NATIVE
+        token_type_str = meta.token_type.value if hasattr(meta.token_type, "value") else str(meta.token_type)
+        trust_level_str = meta.trust_level.value if hasattr(meta.trust_level, "value") else str(meta.trust_level)
+        op_permitted = (
+            bool(meta.operator_funding_permitted)
+            if meta.operator_funding_permitted is not None
+            else bool(meta.is_funding_permitted)
+        )
+        failure_reason = (
+            scrub_rpc_secrets(meta.verification_failure_reason)
+            if meta.verification_failure_reason
+            else None
+        )
+        serialized_tokens.append(
+            {
+                "chain_id": resolved_chain_id,
+                "token_address": (
+                    ETH_SENTINEL_ADDRESS
+                    if is_native
+                    else Web3.to_checksum_address(meta.token_address)
+                ),
+                "symbol": meta.symbol,
+                "name": meta.name,
+                "decimals": int(meta.decimals),
+                "token_type": token_type_str,
+                "is_native": is_native,
+                "is_enabled": bool(meta.is_enabled),
+                "operator_funding_permitted": op_permitted,
+                "on_chain_allowed": bool(meta.on_chain_allowed),
+                "is_funding_permitted": bool(meta.is_funding_permitted),
+                "can_fund": bool(meta.can_fund()),
+                "trust_level": trust_level_str,
+                "verification_failure_reason": failure_reason,
+                "verified_at": meta.verified_at,
+            }
+        )
+
+    return {
+        "chain_id": resolved_chain_id,
+        "v3_contract_address": v3_address,
+        "tokens": serialized_tokens,
     }

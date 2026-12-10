@@ -749,8 +749,9 @@ def test_35_part_d_python_and_solidity_type_strings_match_frozen_specification_e
     from pathlib import Path
     import re
 
-    # Read Solidity contract directly from disk
-    sol_path = Path("contracts/src/CipherTradeEscrowV3.sol")
+    # Read Solidity contract directly from disk regardless of working directory
+    repo_root = Path(__file__).resolve().parents[2]
+    sol_path = repo_root / "contracts" / "src" / "CipherTradeEscrowV3.sol"
     assert sol_path.is_file(), "CipherTradeEscrowV3.sol must exist"
     sol_content = sol_path.read_text(encoding="utf-8")
 

@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from app.models.models import RequirementStatus
 from app.config import get_settings
@@ -23,7 +23,7 @@ class RequirementCreate(BaseModel):
     budget_max: Optional[float] = Field(None, ge=0)
     currency: Optional[str] = Field("ETH", max_length=10)
     token_address: Optional[str] = None
-    token_decimals: Optional[int] = None
+    token_decimals: Optional[StrictInt] = Field(None, ge=0, le=255)
 
     def model_post_init(self, __context) -> None:  # type: ignore[override]
         if self.budget_min is not None and self.budget_max is not None:
@@ -58,7 +58,7 @@ class RequirementUpdate(BaseModel):
     budget_max: Optional[float] = Field(None, ge=0)
     currency: Optional[str] = Field(None, max_length=10)
     token_address: Optional[str] = None
-    token_decimals: Optional[int] = None
+    token_decimals: Optional[StrictInt] = Field(None, ge=0, le=255)
     status: Optional[RequirementStatus] = None
 
     def model_post_init(self, __context) -> None:  # type: ignore[override]
@@ -92,7 +92,7 @@ class RequirementRead(BaseModel):
     budget_max: Optional[float] = None
     currency: str = "ETH"
     token_address: Optional[str] = None
-    token_decimals: Optional[int] = None
+    token_decimals: Optional[StrictInt] = Field(None, ge=0, le=255)
     chain_id: Optional[int] = None
     budget_min_base_units: Optional[str] = None
     budget_max_base_units: Optional[str] = None

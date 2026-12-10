@@ -6,10 +6,11 @@ from datetime import datetime
 from typing import Optional
 
 from decimal import Decimal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from web3 import Web3
 
 from app.config import get_settings
+from app.core.numeric import UNIX_TIMESTAMP_MAX
 from app.core.token_registry import get_token_registry
 from app.core.token_conversion import to_base_units, from_base_units
 from app.models.models import OfferStatus
@@ -22,8 +23,8 @@ class OfferCreate(BaseModel):
     price: Optional[float] = Field(None, gt=0, description="Alias for amount")
     currency: Optional[str] = Field("ETH", max_length=10)
     token_address: Optional[str] = None
-    token_decimals: Optional[int] = None
-    delivery_deadline: int = Field(..., gt=0, description="Unix timestamp for delivery deadline")
+    token_decimals: Optional[StrictInt] = Field(None, ge=0, le=255)
+    delivery_deadline: StrictInt = Field(..., gt=0, le=UNIX_TIMESTAMP_MAX, description="Unix timestamp for delivery deadline")
     terms: str = Field(..., min_length=10, max_length=4096)
 
     def model_post_init(self, __context) -> None:  # type: ignore[override]
@@ -62,7 +63,7 @@ class OfferCreate(BaseModel):
 
 class OfferUpdate(BaseModel):
     price_eth: Optional[float] = Field(None, gt=0)
-    delivery_deadline: Optional[int] = Field(None, gt=0)
+    delivery_deadline: Optional[StrictInt] = Field(None, gt=0, le=UNIX_TIMESTAMP_MAX)
     terms: Optional[str] = Field(None, min_length=10, max_length=4096)
 
 

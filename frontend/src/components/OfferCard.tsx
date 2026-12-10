@@ -1,7 +1,8 @@
 import { Card } from './ui/Card';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
-import { Clock, Coins, ShieldCheck } from 'lucide-react';
+import { Clock, Coins, FileSignature, ShieldCheck } from 'lucide-react';
+import { formatTokenUnitsExact } from '../utils/numeric';
 import type { Offer } from '../types';
 
 type OfferBadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'info' | 'electric';
@@ -23,6 +24,7 @@ interface Props {
   onReject?: (id: string) => void;
   onWithdraw?: (id: string) => void;
   onFund?: (offer: Offer) => void;
+  onSignConsent?: (offer: Offer) => void;
   loading?: boolean;
 }
 
@@ -33,17 +35,28 @@ export function OfferCard({
   onReject,
   onWithdraw,
   onFund,
+  onSignConsent,
   loading,
 }: Props) {
+  const symbol = o.currency || 'ETH';
+  const decimals = o.token_decimals ?? (symbol === 'ETH' ? 18 : 6);
+  const amountDisplay =
+    o.price_base_units !== null && o.price_base_units !== undefined
+      ? formatTokenUnitsExact(o.price_base_units, decimals)
+      : String(o.price_eth);
   const deadline = new Date(o.delivery_deadline * 1000).toLocaleDateString();
+
   return (
     <Card className="flex flex-col gap-3">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-2 text-white font-semibold">
           <Coins className="w-4 h-4 text-cyan-400" />
-          {o.price_eth} ETH
+          {amountDisplay} {symbol}
         </span>
-        <Badge variant={offerStatusVariant(o.status)}>{o.status}</Badge>
+        <div className="flex items-center gap-1.5">
+          {o.chain_id && <Badge variant="default">Chain {o.chain_id}</Badge>}
+          <Badge variant={offerStatusVariant(o.status)}>{o.status}</Badge>
+        </div>
       </div>
       <p className="text-sm text-slate-400 line-clamp-3">{o.terms}</p>
       <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -79,7 +92,20 @@ export function OfferCard({
             onClick={() => onFund(o)}
             leftIcon={<ShieldCheck className="w-4 h-4" />}
           >
-            Fund Escrow
+            Fund / Sign Escrow
+          </Button>
+        </div>
+      )}
+
+      {o.status === 'accepted' && viewerRole === 'seller' && onSignConsent && (
+        <div className="flex gap-2 pt-1">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => onSignConsent(o)}
+            leftIcon={<FileSignature className="w-4 h-4 text-cyan-400" />}
+          >
+            Review & Sign Consent
           </Button>
         </div>
       )}

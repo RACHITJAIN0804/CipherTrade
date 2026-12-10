@@ -24,6 +24,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Enum,
@@ -292,7 +293,7 @@ class Offer(Base):
     )
 
     # Unix timestamp the seller commits to deliver by (mirrors contract deadline)
-    delivery_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    delivery_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     terms: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[OfferStatus] = mapped_column(
         Enum(OfferStatus, name="offer_status"),
@@ -367,7 +368,7 @@ class EscrowDeal(Base):
     previous_agreement_hash: Mapped[str | None] = mapped_column(String(66), nullable=True)
 
     # Deadline (Unix timestamp) submitted to the contract
-    deadline_ts: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline_ts: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     # agreement_hash = keccak256(abi.encode(offer_id, price, deadline, ...))
     # Computed by the backend and verified against the on-chain event.
@@ -767,7 +768,7 @@ class AgreementConsentChallenge(Base):
     agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False, index=True)
     chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
     nonce: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -813,7 +814,7 @@ class AgreementConsent(Base):
     chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
     nonce: Mapped[str] = mapped_column(String(64), nullable=False)
     signature: Mapped[str] = mapped_column(String(132), nullable=False)
-    deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     # Multi-token V3 fields (Phase 6.2.2.2)
     agreement_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
@@ -863,7 +864,7 @@ class AgreementAmendment(Base):
     amount_eth: Mapped[float] = mapped_column(Numeric(20, 8), nullable=False)
     fee_bps: Mapped[int] = mapped_column(Integer, nullable=False)
     treasury_address: Mapped[str] = mapped_column(String(42), nullable=False)
-    delivery_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    delivery_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     # Identifiers & on-chain anchors
     chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -908,12 +909,12 @@ class DeadlineExtensionChallenge(Base):
     chain_deal_id: Mapped[int] = mapped_column(Integer, nullable=False)
     deal_uuid_hash: Mapped[str] = mapped_column(String(66), nullable=False)
     agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
-    current_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
-    new_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    current_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    new_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
     contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
     nonce: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
-    deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -950,13 +951,13 @@ class DeadlineExtensionConsent(Base):
     chain_deal_id: Mapped[int] = mapped_column(Integer, nullable=False)
     deal_uuid_hash: Mapped[str] = mapped_column(String(66), nullable=False)
     agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
-    current_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
-    new_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    current_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    new_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
     contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
     nonce: Mapped[str] = mapped_column(String(64), nullable=False)
     signature: Mapped[str] = mapped_column(String(132), nullable=False)
-    deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_now, nullable=False
     )
@@ -986,8 +987,8 @@ class DeadlineExtension(Base):
     chain_deal_id: Mapped[int] = mapped_column(Integer, nullable=False)
     deal_uuid_hash: Mapped[str] = mapped_column(String(66), nullable=False)
     agreement_hash: Mapped[str] = mapped_column(String(66), nullable=False)
-    old_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
-    new_deadline: Mapped[int] = mapped_column(Integer, nullable=False)
+    old_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    new_deadline: Mapped[int] = mapped_column(BigInteger, nullable=False)
     chain_id: Mapped[int] = mapped_column(Integer, nullable=False)
     contract_address: Mapped[str] = mapped_column(String(42), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="EXECUTED", nullable=False)

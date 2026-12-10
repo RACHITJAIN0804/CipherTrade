@@ -652,7 +652,8 @@ async def test_18_incompatible_legacy_7_field_schema_returns_400(client: AsyncCl
             "name": "CipherTrade",
             "version": "1",
             "chainId": 31337,
-            "verifyingContract": get_settings().escrow_contract_address,
+            "verifyingContract": get_settings().escrow_contract_address
+            or "0x5FbDB2315678afecb367f032d93F642f64180aa3",
         },
         "message": {
             "agreementHash": deal["agreement_hash"],

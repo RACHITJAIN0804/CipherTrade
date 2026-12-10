@@ -48,57 +48,57 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
      * @notice Full commercial agreement terms for canonical hashing and EIP-712 consent.
      */
     struct CommercialAgreementV3 {
-        bytes32 agreementHash;         // Authoritative Keccak-256 agreement terms hash
+        bytes32 agreementHash; // Authoritative Keccak-256 agreement terms hash
         bytes32 previousAgreementHash; // Hash of previous agreement version (bytes32(0) for v1)
-        uint256 agreementVersion;      // Version number (1 for initial, N+1 for amendments)
-        string offerId;                // Authoritative marketplace offer UUID string
-        string dealId;                 // Authoritative marketplace escrow deal UUID string
-        address buyer;                 // Authoritative buyer wallet address
-        address seller;                // Authoritative seller wallet address
-        address token;                 // address(0) for Native ETH; ERC-20 contract address otherwise
-        uint256 amount;                // Exact escrow deposit amount in base units
-        uint256 feeBps;                // Snapshotted platform fee in basis points (100 = 1.00%)
-        address treasury;              // Snapshotted treasury recipient for this specific deal
-        uint256 deliveryDeadline;      // Unix timestamp for seller delivery
+        uint256 agreementVersion; // Version number (1 for initial, N+1 for amendments)
+        string offerId; // Authoritative marketplace offer UUID string
+        string dealId; // Authoritative marketplace escrow deal UUID string
+        address buyer; // Authoritative buyer wallet address
+        address seller; // Authoritative seller wallet address
+        address token; // address(0) for Native ETH; ERC-20 contract address otherwise
+        uint256 amount; // Exact escrow deposit amount in base units
+        uint256 feeBps; // Snapshotted platform fee in basis points (100 = 1.00%)
+        address treasury; // Snapshotted treasury recipient for this specific deal
+        uint256 deliveryDeadline; // Unix timestamp for seller delivery
     }
 
     /**
      * @notice Role-specific cryptographic consent proof.
      */
     struct PartyConsentProofV3 {
-        string nonce;                  // Single-use challenge nonce (64-char hex string)
-        uint256 deadline;              // Consent challenge expiration timestamp
-        bytes signature;               // 65-byte ECDSA signature in (r, s, v) layout
+        string nonce; // Single-use challenge nonce (64-char hex string)
+        uint256 deadline; // Consent challenge expiration timestamp
+        bytes signature; // 65-byte ECDSA signature in (r, s, v) layout
     }
 
     /**
      * @notice Lifecycle states for an escrow deal.
      */
     enum State {
-        FUNDED,     // 0: Buyer deposited funds; awaiting delivery
-        CONFIRMED,  // 1: Buyer confirmed delivery; seller may withdraw
-        RELEASED,   // 2: Funds sent to seller (minus fee) — terminal
-        REFUNDED,   // 3: Funds returned to buyer (100%, zero fee) — terminal
-        CANCELLED,  // 4: Buyer cancelled after deadline expired (100%, zero fee) — terminal
-        DISPUTED,   // 5: A party raised a dispute; awaiting arbitration
-        RESOLVED    // 6: Arbitrator resolved the dispute — terminal
+        FUNDED, // 0: Buyer deposited funds; awaiting delivery
+        CONFIRMED, // 1: Buyer confirmed delivery; seller may withdraw
+        RELEASED, // 2: Funds sent to seller (minus fee) — terminal
+        REFUNDED, // 3: Funds returned to buyer (100%, zero fee) — terminal
+        CANCELLED, // 4: Buyer cancelled after deadline expired (100%, zero fee) — terminal
+        DISPUTED, // 5: A party raised a dispute; awaiting arbitration
+        RESOLVED // 6: Arbitrator resolved the dispute — terminal
     }
 
     /**
      * @notice Core on-chain record for an escrow deal.
      */
     struct DealV3 {
-        bytes32 dealUuidHash;          // keccak256 of off-chain deal UUID string
+        bytes32 dealUuidHash; // keccak256 of off-chain deal UUID string
         address buyer;
         address seller;
-        address token;                 // address(0) for Native ETH; ERC-20 contract address otherwise
-        uint256 amount;                // Base units locked in this deal
-        uint256 feeBps;                // Platform fee in basis points
-        address treasury;              // Fee recipient address
-        uint256 deadline;              // Delivery deadline (Unix timestamp)
+        address token; // address(0) for Native ETH; ERC-20 contract address otherwise
+        uint256 amount; // Base units locked in this deal
+        uint256 feeBps; // Platform fee in basis points
+        address treasury; // Fee recipient address
+        uint256 deadline; // Delivery deadline (Unix timestamp)
         State state;
-        bool fundsWithdrawn;           // Pull-payment protection against double-transfer
-        bytes32 agreementHash;         // Authoritative agreement hash at funding
+        bool fundsWithdrawn; // Pull-payment protection against double-transfer
+        bytes32 agreementHash; // Authoritative agreement hash at funding
     }
 
     /**
@@ -138,9 +138,8 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         )
     );
 
-    bytes32 private constant _EIP712_DOMAIN_TYPEHASH = keccak256(
-        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
-    );
+    bytes32 private constant _EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
 
     bytes32 private constant _HASHED_NAME = keccak256(bytes("CipherTrade"));
     bytes32 private constant _HASHED_VERSION = keccak256(bytes("3"));
@@ -211,18 +210,16 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         uint256 deliveryDeadline
     );
 
-    event DeliveryDeadlineExtended(
-        uint256 indexed chainDealId,
-        uint256 oldDeadline,
-        uint256 newDeadline
-    );
+    event DeliveryDeadlineExtended(uint256 indexed chainDealId, uint256 oldDeadline, uint256 newDeadline);
 
     event DeliveryConfirmed(uint256 indexed chainDealId);
     event PaymentReleased(uint256 indexed chainDealId, address indexed seller, uint256 sellerAmount, uint256 feeAmount);
     event RefundIssued(uint256 indexed chainDealId, address indexed buyer, uint256 amount);
     event DealCancelled(uint256 indexed chainDealId, address indexed buyer, uint256 amount);
     event DisputeRaised(uint256 indexed chainDealId, address indexed raisedBy);
-    event DisputeResolved(uint256 indexed chainDealId, address indexed recipient, uint256 recipientAmount, uint256 feeAmount);
+    event DisputeResolved(
+        uint256 indexed chainDealId, address indexed recipient, uint256 recipientAmount, uint256 feeAmount
+    );
 
     event TokenAllowedSet(address indexed token, bool allowed);
     event FeeBpsUpdated(uint256 oldFeeBps, uint256 newFeeBps);
@@ -256,6 +253,9 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
     error BuyerImmutable(address currentBuyer, address newBuyer);
     error SellerImmutable(address currentSeller, address newSeller);
     error OfferImmutable(string currentOfferId, string newOfferId);
+    error TokenImmutable(address currentToken, address newToken);
+    error FeeBpsImmutable(uint256 currentFeeBps, uint256 newFeeBps);
+    error TreasuryImmutable(address currentTreasury, address newTreasury);
     error ConsentExpired(string party, uint256 deadline, uint256 currentTimestamp);
     error NonceReplayed(address signer, string nonce);
     error InvalidSignatureLength();
@@ -294,12 +294,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
 
     // ─── Constructor ──────────────────────────────────────────────────────────
 
-    constructor(
-        address initialOwner,
-        address _arbitrator,
-        address _treasury,
-        uint256 _feeBps
-    ) Ownable(initialOwner) {
+    constructor(address initialOwner, address _arbitrator, address _treasury, uint256 _feeBps) Ownable(initialOwner) {
         if (initialOwner == address(0)) revert ZeroAddress();
         if (_arbitrator == address(0)) revert ZeroAddress();
         if (_treasury == address(0)) revert ZeroAddress();
@@ -352,15 +347,8 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
      * @notice Computes the dynamic EIP-712 domain separator for V3.
      */
     function domainSeparator() public view returns (bytes32) {
-        return keccak256(
-            abi.encode(
-                _EIP712_DOMAIN_TYPEHASH,
-                _HASHED_NAME,
-                _HASHED_VERSION,
-                block.chainid,
-                address(this)
-            )
-        );
+        return
+            keccak256(abi.encode(_EIP712_DOMAIN_TYPEHASH, _HASHED_NAME, _HASHED_VERSION, block.chainid, address(this)));
     }
 
     /**
@@ -489,9 +477,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
      * @notice Computes the final EIP-712 digest given a struct hash.
      */
     function computeDigest(bytes32 structHash) public view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked("\x19\x01", domainSeparator(), structHash)
-        );
+        return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
     }
 
     // ─── Pre-Funding Agreement Registration & Amendments ──────────────────────
@@ -516,6 +502,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         if (agreement.deliveryDeadline <= block.timestamp) revert InvalidDeadline();
         if (agreement.feeBps > MAX_FEE_BPS) revert InvalidFeeBps(agreement.feeBps, MAX_FEE_BPS);
         if (agreement.treasury == address(0)) revert ZeroAddress();
+        if (!isTokenAllowed[agreement.token]) revert TokenNotAllowed(agreement.token);
 
         bytes32 expectedHash = computeAgreementTermsHash(agreement);
         if (agreement.agreementHash != expectedHash) {
@@ -564,7 +551,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         AuthorizedAgreement storage current = authorizedAgreement[dealUuidHash];
         if (current.version == 0) revert InitialAgreementNotRegistered();
 
-        // Enforce party and offer immutability
+        // Enforce party, offer, token, fee, and treasury immutability
         if (newAgreement.buyer != current.buyer) {
             revert BuyerImmutable(current.buyer, newAgreement.buyer);
         }
@@ -573,6 +560,15 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         }
         if (keccak256(bytes(newAgreement.offerId)) != keccak256(bytes(current.offerId))) {
             revert OfferImmutable(current.offerId, newAgreement.offerId);
+        }
+        if (newAgreement.token != current.token) {
+            revert TokenImmutable(current.token, newAgreement.token);
+        }
+        if (newAgreement.feeBps != current.feeBps) {
+            revert FeeBpsImmutable(current.feeBps, newAgreement.feeBps);
+        }
+        if (newAgreement.treasury != current.treasury) {
+            revert TreasuryImmutable(current.treasury, newAgreement.treasury);
         }
 
         // Sequential chaining invariants
@@ -587,6 +583,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         if (newAgreement.deliveryDeadline <= block.timestamp) revert InvalidDeadline();
         if (newAgreement.feeBps > MAX_FEE_BPS) revert InvalidFeeBps(newAgreement.feeBps, MAX_FEE_BPS);
         if (newAgreement.treasury == address(0)) revert ZeroAddress();
+        if (!isTokenAllowed[newAgreement.token]) revert TokenNotAllowed(newAgreement.token);
 
         bytes32 expectedHash = computeAgreementTermsHash(newAgreement);
         if (newAgreement.agreementHash != expectedHash) {
@@ -596,13 +593,11 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
         _verifyAndConsumeConsent(newAgreement, buyerProof, "buyer", newAgreement.buyer);
         _verifyAndConsumeConsent(newAgreement, sellerProof, "seller", newAgreement.seller);
 
+        // token, feeBps, and treasury are immutable across amendments and remain anchored from v1
         current.version = newAgreement.agreementVersion;
         current.previousAgreementHash = current.agreementHash;
         current.agreementHash = newAgreement.agreementHash;
-        current.token = newAgreement.token;
         current.amount = newAgreement.amount;
-        current.feeBps = newAgreement.feeBps;
-        current.treasury = newAgreement.treasury;
         current.deliveryDeadline = newAgreement.deliveryDeadline;
 
         emit AgreementAmended(
@@ -860,11 +855,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
     /**
      * @notice Either buyer or seller raises a dispute on a FUNDED or CONFIRMED deal.
      */
-    function raiseDispute(uint256 chainDealId)
-        external
-        nonReentrant
-        onlyParty(chainDealId)
-    {
+    function raiseDispute(uint256 chainDealId) external nonReentrant onlyParty(chainDealId) {
         DealV3 storage deal = _deals[chainDealId];
         if (deal.state != State.FUNDED && deal.state != State.CONFIRMED) {
             revert InvalidState(deal.state, State.FUNDED);
@@ -928,10 +919,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
     /**
      * @notice Recovers signer from 32-byte digest and 65-byte signature with EIP-2 low-s guard.
      */
-    function recoverSigner(
-        bytes32 digest,
-        bytes calldata signature
-    ) external pure returns (address) {
+    function recoverSigner(bytes32 digest, bytes calldata signature) external pure returns (address) {
         return _recoverSigner(digest, signature);
     }
 
@@ -1003,10 +991,7 @@ contract CipherTradeEscrowV3 is Ownable2Step, ReentrancyGuard {
     /**
      * @dev Low-level signature recovery enforcing 65-byte length, low-s (EIP-2), and valid v.
      */
-    function _recoverSigner(
-        bytes32 digest,
-        bytes calldata signature
-    ) internal pure returns (address) {
+    function _recoverSigner(bytes32 digest, bytes calldata signature) internal pure returns (address) {
         if (signature.length != 65) revert InvalidSignatureLength();
 
         bytes32 r;

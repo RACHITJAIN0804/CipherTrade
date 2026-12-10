@@ -255,3 +255,33 @@ No listing titles, offer text, message references, personal data, or negotiation
 | CSS framework | Tailwind CSS v4 | Utility-first with @tailwindcss/vite; no separate config file |
 | Wallet integration | MetaMask + Ethers.js v6 | Most widely supported; Ethers v6 is tree-shakeable |
 | E2EE protocol | Signal Protocol (Phase 3) | Published security proofs; audited reference implementation |
+
+---
+
+## 9. Backend V3 API & Serialization Contract
+
+This section documents implemented backend REST behavior for V3 multi-token deals, EIP-712 challenges, and token discovery (frontend UI integration `G-01` remains a separate track).
+
+### V3 Transaction Response Fields (`EscrowTransactionRead`)
+The following endpoints serialize `EscrowTransactionRead` via `format_escrow_transaction()` preserving all persisted V3 columns alongside legacy fields:
+- `GET /api/v1/escrow/deals/buyer`
+- `GET /api/v1/escrow/deals/seller`
+- `GET /api/v1/escrow/{deal_id}`
+- `POST /api/v1/escrow/deals/{deal_id}/sync`
+
+Preserved V3 fields: `chain_id` (`int | null`), `token_address` (`str | null`), `token_symbol` (`str | null`), `token_decimals` (`int | null`), `amount_base_units` (exact base-10 decimal integer string, never converted through `float`), `fee_bps` (`int | null`), `treasury_address` (`str | null`), `agreement_version` (`int | null`), and `previous_agreement_hash` (`str | null`). Legacy V1/V2 deals with nullable V3 fields retain `null` values without synthesized V3 defaults.
+
+### EIP-712 Integer Precision Policy (`JSON` Transport)
+- EIP-712 `uint256` `amount` fields in `ConsentChallengeResponse.message` (initial V1/V2/V3 consent and V3 pre-funding amendments), `CommercialAgreementPayload`, and `CommercialAgreementV3Payload` are always serialized in JSON as exact unrounded base-10 decimal strings (e.g. `"1512345678901234567"`), avoiding IEEE-754 precision loss above JavaScript `Number.MAX_SAFE_INTEGER` (`9007199254740991`).
+- Any auxiliary EIP-712 `uint256` message field exceeding `9007199254740991` is likewise serialized as an exact base-10 decimal string, while floats, booleans, negative values, scientific notation, and values above `2^256 - 1` are rejected.
+
+### Token Registry Discovery (`GET /api/v1/escrow/tokens`)
+- **Authentication:** Requires a valid bearer session (`get_current_user`), matching `GET /api/v1/escrow/contract-info`.
+- **Query parameter:** Optional `chain_id` (`31337` Anvil or `11155111` Sepolia). When omitted, resolves to backend `CHAIN_ID` (`SUPPORTED_CHAIN_IDS`); unsupported chains return HTTP `400`, and missing/invalid V3 or registry configuration returns HTTP `503`.
+- **Response envelope:** `{ "chain_id": <int>, "v3_contract_address": <str | null>, "tokens": [ ... ] }` scoped strictly to that single `chain_id` without RPC URLs or secrets.
+- **Registry Visibility vs. Fundability:** Presence in `tokens` does **not** imply a token is fundable. Each entry separates:
+  - `is_enabled`: Operator enablement flag for new deals.
+  - `operator_funding_permitted`: Operator funding policy intent.
+  - `on_chain_allowed`: Last verified `CipherTradeEscrowV3.isTokenAllowed(token)` state.
+  - `trust_level`: `"CONFIGURED"`, `"VERIFIED"`, or `"FAILED"`.
+  - `can_fund`: Authoritative derived eligibility (`true` only when enabled, operator-permitted, on-chain allowed, `VERIFIED`, un-expired TTL, and free of verification failures).

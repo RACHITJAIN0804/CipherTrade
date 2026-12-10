@@ -27,11 +27,25 @@ from web3 import Web3
 
 from app.config import get_settings
 from app.core.blockchain import (
+    ANVIL_DEFAULT_TREASURY_ADDRESS,
+    SUPPORTED_CHAIN_IDS,
     get_escrow_v3_contract,
     get_web3,
     load_v3_contract_abi,
+    resolve_rpc_url_for_chain,
+    resolve_v1_contract_address,
+    resolve_v2_contract_address,
+    resolve_v3_platform_fee_bps,
+    resolve_v3_treasury_address,
+    scrub_rpc_secrets,
+    verify_v3_onchain_treasury_and_fee_parity,
 )
-from app.core.numeric import validate_base_units_str
+from app.core.numeric import (
+    UINT256_MAX,
+    UNIX_TIMESTAMP_MAX,
+    validate_base_units_str,
+    validate_unix_timestamp,
+)
 from app.models.models import (
     AgreementAmendment,
     AgreementConsent,
@@ -62,8 +76,13 @@ from app.schemas.consent import (
     PartyConsentProofPayload,
 )
 from app.services import agreement_service, escrow_service
-from app.core.token_registry import get_token_registry, ETH_SENTINEL_ADDRESS
-from app.core.token_conversion import from_base_units, to_base_units
+from app.core.token_registry import (
+    CHAIN_ID_SEPOLIA,
+    ETH_SENTINEL_ADDRESS,
+    UnsupportedChainError,
+    get_token_registry,
+)
+from app.core.token_conversion import from_base_units, to_base_units, to_exact_uint256_str
 
 logger = logging.getLogger(__name__)
 
@@ -148,28 +167,104 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def get_configured_v2_address(required: bool = False) -> Optional[str]:
+def resolve_effective_deal_or_offer_chain_id(
+    deal: Optional[EscrowDeal],
+    offer: Optional[Offer],
+    settings: Optional[Any] = None,
+) -> int:
     """
-    Return checksummed CipherTradeEscrowV2 address if configured.
+    Resolve effective chain ID consistently using precedence:
+      deal.chain_id -> offer.chain_id -> settings.chain_id.
+
+    Fails closed on unsupported chain IDs while preserving V3 fail-closed checks
+    when `deal.chain_id` itself is required downstream.
+    """
+    if deal is not None and deal.chain_id is not None:
+        cid = int(deal.chain_id)
+    elif offer is not None and offer.chain_id is not None:
+        cid = int(offer.chain_id)
+    else:
+        cfg = settings or get_settings()
+        cid = int(cfg.chain_id)
+
+    if cid not in SUPPORTED_CHAIN_IDS:
+        raise UnsupportedChainError(f"Unsupported chain_id: {cid}")
+    return cid
+
+
+def _resolve_and_verify_v3_consent_terms(
+    deal: EscrowDeal,
+    chain_id: int,
+    v3_addr: str,
+    settings: Any,
+) -> tuple[int, str]:
+    """
+    Resolve effective fee_bps and treasury_address for a V3 deal without Anvil fallbacks
+    on Sepolia, and enforce live on-chain V3.treasury() / V3.feeBps() parity on Sepolia.
+    """
+    configured_fee = resolve_v3_platform_fee_bps(settings)
+    configured_treasury = resolve_v3_treasury_address(chain_id, settings)
+
+    fee_bps = int(deal.fee_bps) if deal.fee_bps is not None else configured_fee
+    if deal.treasury_address:
+        treasury_addr = Web3.to_checksum_address(deal.treasury_address)
+    else:
+        treasury_addr = configured_treasury
+
+    if int(chain_id) == CHAIN_ID_SEPOLIA:
+        authoritative_v3 = get_token_registry().get_v3_contract_address(CHAIN_ID_SEPOLIA)
+        if Web3.to_checksum_address(v3_addr) != authoritative_v3:
+            raise ValueError(
+                f"Persisted Sepolia V3 contract address ({v3_addr}) does not match configured "
+                f"Sepolia V3 contract ({authoritative_v3})."
+            )
+        if treasury_addr == ANVIL_DEFAULT_TREASURY_ADDRESS:
+            raise ValueError(
+                "Sepolia deal treasury address cannot use the local Anvil default treasury address."
+            )
+        if treasury_addr != configured_treasury:
+            raise ValueError(
+                f"Persisted Sepolia deal treasury ({treasury_addr}) does not match configured "
+                f"Sepolia treasury ({configured_treasury})."
+            )
+        if fee_bps != configured_fee:
+            raise ValueError(
+                f"Persisted Sepolia deal fee_bps ({fee_bps}) does not match configured "
+                f"platform_fee_bps ({configured_fee})."
+            )
+        verify_v3_onchain_treasury_and_fee_parity(
+            chain_id=chain_id,
+            v3_contract_address=authoritative_v3,
+            expected_treasury=treasury_addr,
+            expected_fee_bps=fee_bps,
+        )
+
+    return fee_bps, treasury_addr
+
+
+def get_configured_v2_address(required: bool = False, chain_id: Optional[int] = None) -> Optional[str]:
+    """
+    Return checksummed CipherTradeEscrowV2 address if configured for `chain_id` (or `settings.chain_id`).
     Validates address format and raises ConfigurationError if configured but invalid.
     If required=True and address is missing or invalid, raises ConfigurationError.
     NEVER falls back to escrow_contract_address.
     """
     settings = get_settings()
-    addr = getattr(settings, "escrow_v2_contract_address", None)
-    if not addr or not str(addr).strip():
+    cid = int(chain_id if chain_id is not None else settings.chain_id)
+    try:
+        resolved = resolve_v2_contract_address(cid, settings)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Configured escrow_v2_contract_address is not a valid Ethereum address: {exc}"
+        ) from exc
+    if not resolved:
         if required:
             raise ConfigurationError(
                 "CipherTradeEscrowV2 contract address is not configured. "
                 "On-chain V2 deployment configuration is missing."
             )
         return None
-    addr_str = str(addr).strip()
-    if not Web3.is_address(addr_str):
-        raise ConfigurationError(
-            f"Configured escrow_v2_contract_address '{addr_str}' is not a valid Ethereum address."
-        )
-    return Web3.to_checksum_address(addr_str)
+    return resolved
 
 
 def get_consent_eip712_domain(
@@ -429,10 +524,12 @@ async def get_consent_status(
         deal = (await db.execute(stmt_d)).scalar_one_or_none()
 
     currency = (offer.currency or "ETH").strip().upper()
+    effective_offer_chain = resolve_effective_deal_or_offer_chain_id(deal, offer)
     contract_version = escrow_service.resolve_contract_version(
         currency=currency,
         explicit_version=getattr(offer, "contract_version", None),
         deal_version=deal.contract_version if deal else None,
+        chain_id=effective_offer_chain,
     )
     is_v3 = (contract_version == "v3")
 
@@ -556,10 +653,12 @@ async def create_consent_challenge(
         deal = (await db.execute(stmt_d)).scalar_one_or_none()
 
     currency = (offer.currency or "ETH").strip().upper()
+    effective_offer_chain = resolve_effective_deal_or_offer_chain_id(deal, offer, settings)
     contract_version = escrow_service.resolve_contract_version(
         currency=currency,
         explicit_version=getattr(offer, "contract_version", None),
         deal_version=deal.contract_version if deal else None,
+        chain_id=effective_offer_chain,
     )
     is_v3 = (contract_version == "v3")
 
@@ -592,12 +691,13 @@ async def create_consent_challenge(
             raise ValueError(f"Persisted V3 deal '{deal.id}' is missing or has invalid contract_address.")
         v3_addr = Web3.to_checksum_address(deal.contract_address)
 
-        # Authorize token funding eligibility on the authoritative deal chain
+        # Authorize token funding eligibility and Sepolia treasury/fee parity on deal chain
         meta = registry.ensure_verified_for_funding(chain_id, currency)
-        fee_bps = int(deal.fee_bps if deal.fee_bps is not None else getattr(settings, "platform_fee_bps", 250))
-        raw_treasury = deal.treasury_address or getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
-        treasury_addr = Web3.to_checksum_address(raw_treasury)
-        amount_base_units = int(deal.amount_base_units)
+        fee_bps, treasury_addr = _resolve_and_verify_v3_consent_terms(
+            deal, chain_id, v3_addr, settings
+        )
+        amount_base_units_str = to_exact_uint256_str(deal.amount_base_units, field_name="amount_base_units")
+        amount_base_units = int(amount_base_units_str)
         delivery_deadline = int(deal.deadline_ts)
 
         # Authoritative V3 canonical terms hash derived from persisted draft deal
@@ -618,11 +718,15 @@ async def create_consent_challenge(
         if deal.agreement_hash and deal.agreement_hash.lower() != authoritative_hash:
             raise ValueError("Persisted deal agreement hash does not match authoritative terms hash.")
     else:
-        chain_id = offer.chain_id or settings.chain_id
+        chain_id = effective_offer_chain
         meta = registry.get_token(chain_id, currency)
         effective_deal_id = deal.id if deal else (deal_id or (offer.escrow_deal.id if offer.escrow_deal else None))
         delivery_deadline = int(offer.delivery_deadline)
-        amount_base_units = int(offer.price_base_units) if offer.price_base_units else int(to_base_units(offer.price_eth, meta.decimals))
+        if offer.price_base_units:
+            amount_base_units_str = to_exact_uint256_str(offer.price_base_units, field_name="price_base_units")
+        else:
+            raw_price = offer.price_eth if isinstance(offer.price_eth, Decimal) else Decimal(str(offer.price_eth))
+            amount_base_units_str = to_exact_uint256_str(str(to_base_units(raw_price, meta.decimals)), field_name="amount")
         _, authoritative_hash = agreement_service.generate_canonical_hash_for_entities(
             offer, offer.requirement
         )
@@ -661,7 +765,7 @@ async def create_consent_challenge(
             "buyer": buyer_wallet,
             "seller": seller_wallet,
             "token": deal.token_address or meta.token_address,
-            "amount": amount_base_units,
+            "amount": amount_base_units_str,
             "feeBps": fee_bps,
             "treasury": Web3.to_checksum_address(treasury_addr),
             "deliveryDeadline": delivery_deadline,
@@ -672,11 +776,10 @@ async def create_consent_challenge(
         }
     else:
         if contract_version == "v1":
-            contract_addr = settings.escrow_contract_address
+            contract_addr = resolve_v1_contract_address(chain_id, settings)
         else:
-            v2_addr = get_configured_v2_address()
-            contract_addr = v2_addr if v2_addr else settings.escrow_contract_address
-        domain = get_consent_eip712_domain(settings.chain_id, contract_addr)
+            contract_addr = get_configured_v2_address(required=True, chain_id=chain_id)
+        domain = get_consent_eip712_domain(chain_id, contract_addr)
         types = get_consent_eip712_types()
         message = {
             "agreementHash": authoritative_hash,
@@ -684,7 +787,7 @@ async def create_consent_challenge(
             "dealId": str(effective_deal_id) if effective_deal_id else "",
             "buyer": buyer_wallet,
             "seller": seller_wallet,
-            "amount": amount_base_units,
+            "amount": amount_base_units_str,
             "deliveryDeadline": delivery_deadline,
             "partyRole": party_role,
             "signer": user_wallet,
@@ -789,10 +892,12 @@ async def verify_and_record_consent(
         deal = await db.get(EscrowDeal, target_deal_id)
 
     currency = (offer.currency or "ETH").strip().upper()
+    effective_offer_chain = resolve_effective_deal_or_offer_chain_id(deal, offer, settings)
     contract_version = escrow_service.resolve_contract_version(
         currency=currency,
         explicit_version=getattr(offer, "contract_version", None),
         deal_version=deal.contract_version if deal else None,
+        chain_id=effective_offer_chain,
     )
     is_v3 = (contract_version == "v3")
 
@@ -807,7 +912,7 @@ async def verify_and_record_consent(
         v3_addr = Web3.to_checksum_address(deal.contract_address)
         chain_id = deal.chain_id
     else:
-        expected_chain_id = (offer.chain_id if offer and offer.chain_id else settings.chain_id)
+        expected_chain_id = effective_offer_chain
         chain_id = challenge.chain_id or expected_chain_id
         v3_addr = None
 
@@ -822,10 +927,12 @@ async def verify_and_record_consent(
         raise ValueError("Both buyer and seller must have verified wallet addresses linked.")
 
     if is_v3:
-        fee_bps = int(deal.fee_bps if deal.fee_bps is not None else getattr(settings, "platform_fee_bps", 250))
-        raw_treasury = deal.treasury_address or getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
-        treasury_addr = Web3.to_checksum_address(raw_treasury)
-        amount_base_units = int(deal.amount_base_units)
+        assert v3_addr is not None
+        fee_bps, treasury_addr = _resolve_and_verify_v3_consent_terms(
+            deal, chain_id, v3_addr, settings
+        )
+        amount_base_units_str = to_exact_uint256_str(deal.amount_base_units, field_name="amount_base_units")
+        amount_base_units = int(amount_base_units_str)
         delivery_deadline = int(deal.deadline_ts)
 
         current_authoritative_hash = agreement_service.hash_v3_agreement_terms(
@@ -890,10 +997,15 @@ async def verify_and_record_consent(
             )
     else:
         if contract_version == "v1":
-            verifying_contract = Web3.to_checksum_address(settings.escrow_contract_address)
+            raw_verifying = resolve_v1_contract_address(chain_id, settings)
+            if not raw_verifying:
+                raise ConfigurationError(
+                    f"Legacy verifying contract address is not configured for chain {chain_id}."
+                )
         else:
-            v2_addr = get_configured_v2_address()
-            verifying_contract = Web3.to_checksum_address(v2_addr if v2_addr else settings.escrow_contract_address)
+            raw_verifying = get_configured_v2_address(required=True, chain_id=chain_id)
+            assert raw_verifying is not None
+        verifying_contract = Web3.to_checksum_address(raw_verifying)
 
         eip712_full_message = {
             "types": get_consent_eip712_types(),
@@ -1105,9 +1217,9 @@ async def get_contract_funding_payload(
         # Part B: Authorize funding eligibility before issuing funding payload
         meta = registry.ensure_verified_for_funding(chain_id, deal.token_symbol)
     else:
-        chain_id = deal.chain_id or settings.chain_id
+        chain_id = resolve_effective_deal_or_offer_chain_id(deal, offer, settings)
         meta = registry.get_token(chain_id, deal.token_symbol)
-        v2_address = get_configured_v2_address(required=True)
+        v2_address = get_configured_v2_address(required=True, chain_id=chain_id)
         assert v2_address is not None
         target_contract_address = v2_address
 
@@ -1245,8 +1357,9 @@ async def get_contract_funding_payload(
     delivery_deadline = int(deal.deadline_ts)
 
     if is_v3:
-        fee_bps = int(deal.fee_bps if deal.fee_bps is not None else getattr(settings, "platform_fee_bps", 250))
-        treasury_addr = deal.treasury_address or getattr(settings, "treasury_address", None) or "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
+        fee_bps, treasury_addr = _resolve_and_verify_v3_consent_terms(
+            deal, chain_id, v3_address, settings
+        )
         token_addr = deal.token_address or meta.token_address
         prev_hash = deal.previous_agreement_hash or ("0x" + "0" * 64)
         ver = deal.agreement_version or 1
@@ -1597,15 +1710,19 @@ def _verify_v3_tx_and_receipt(
     enforcing chain ID, contract destination, and receipt status == 1.
     Fails closed on any RPC failure, missing/pending receipt, or mismatch.
     """
+    target_rpc: Optional[str] = None
     try:
-        w3 = get_web3()
+        settings = get_settings()
+        target_rpc = resolve_rpc_url_for_chain(int(expected_chain_id), settings)
+        default_rpc = str(getattr(settings, "web3_rpc_url", "") or "").strip()
+        w3 = get_web3() if target_rpc == default_rpc else get_web3(rpc_url=target_rpc)
     except Exception as exc:
-        raise ValueError(f"Unable to initialize blockchain RPC client: {exc}") from exc
+        raise ValueError(f"Unable to initialize blockchain RPC client: {scrub_rpc_secrets(str(exc), target_rpc)}") from exc
 
     try:
         connected = bool(w3 and w3.is_connected())
     except Exception as exc:
-        raise ValueError(f"Unable to connect to blockchain RPC node: {exc}") from exc
+        raise ValueError(f"Unable to connect to blockchain RPC node: {scrub_rpc_secrets(str(exc), target_rpc)}") from exc
 
     if not connected:
         raise ValueError("Unable to connect to blockchain RPC node.")
@@ -1613,7 +1730,7 @@ def _verify_v3_tx_and_receipt(
     try:
         current_chain_id = int(w3.eth.chain_id)
     except Exception as exc:
-        raise ValueError(f"Failed to query chain ID from RPC: {exc}") from exc
+        raise ValueError(f"Failed to query chain ID from RPC: {scrub_rpc_secrets(str(exc), target_rpc)}") from exc
 
     if current_chain_id != int(expected_chain_id):
         raise ValueError(f"Chain ID mismatch. Expected {expected_chain_id}, got {current_chain_id}.")
@@ -1621,7 +1738,7 @@ def _verify_v3_tx_and_receipt(
     try:
         tx = w3.eth.get_transaction(clean_tx_hash)
     except Exception as exc:
-        raise ValueError(f"Transaction not found on chain: {exc}") from exc
+        raise ValueError(f"Transaction not found on chain: {scrub_rpc_secrets(str(exc), target_rpc)}") from exc
 
     if tx is None or _extract_field(tx, "blockNumber") is None:
         raise ValueError("Transaction is missing or still pending (not mined yet).")
@@ -1641,7 +1758,7 @@ def _verify_v3_tx_and_receipt(
     try:
         receipt = w3.eth.get_transaction_receipt(clean_tx_hash)
     except Exception as exc:
-        raise ValueError(f"Transaction receipt not found on chain: {exc}") from exc
+        raise ValueError(f"Transaction receipt not found on chain: {scrub_rpc_secrets(str(exc), target_rpc)}") from exc
 
     if receipt is None or _extract_field(receipt, "blockNumber") is None:
         raise ValueError("Transaction receipt is missing or transaction is still pending.")
@@ -1657,7 +1774,7 @@ def _verify_v3_tx_and_receipt(
                 f"Receipt destination ({receipt_to}) does not match persisted V3 contract ({expected_contract_addr})."
             )
 
-    contract = get_escrow_v3_contract(w3, expected_contract_addr)
+    contract = get_escrow_v3_contract(w3, expected_contract_addr, chain_id=expected_chain_id)
     if contract is None:
         raise ValueError("V3 escrow contract could not be loaded or ABI artifact is missing.")
 
@@ -1773,10 +1890,15 @@ async def propose_or_create_amendment(
             raise ValueError(
                 f"Token address is immutable across agreement amendments: cannot change from '{tok_addr}' to '{token_address}'."
             )
-    if token_decimals is not None and int(token_decimals) != tok_decs:
-        raise ValueError(
-            f"Token decimals are immutable across agreement amendments: cannot change from {tok_decs} to {token_decimals}."
-        )
+    if token_decimals is not None:
+        if isinstance(token_decimals, bool) or not isinstance(token_decimals, int):
+            raise ValueError("Token decimals must be a genuine integer.")
+        if token_decimals < 0 or token_decimals > 255:
+            raise ValueError(f"Token decimals must be within [0, 255], got {token_decimals}.")
+        if token_decimals != tok_decs:
+            raise ValueError(
+                f"Token decimals are immutable across agreement amendments: cannot change from {tok_decs} to {token_decimals}."
+            )
 
     # Exact integer base-unit amount conversion (zero float arithmetic for financial terms)
     if amount_base_units is not None:
@@ -1800,8 +1922,11 @@ async def propose_or_create_amendment(
     if int(bu_str) <= 0:
         raise ValueError("Amendment amount must be strictly greater than zero.")
 
-    # Determine delivery deadline
-    new_dl = int(delivery_deadline) if delivery_deadline is not None else int(deal.deadline_ts)
+    # Determine delivery deadline (service-level boundary defense before hashing/persistence)
+    if delivery_deadline is not None:
+        new_dl = validate_unix_timestamp(delivery_deadline, field_name="Delivery deadline", allow_zero=False)
+    else:
+        new_dl = validate_unix_timestamp(int(deal.deadline_ts), field_name="Delivery deadline", allow_zero=False)
     if new_dl <= int(time.time()):
         raise ValueError("Delivery deadline must be in the future.")
 
@@ -1977,7 +2102,7 @@ async def create_amendment_consent_challenge(
         "buyer": buyer_wallet,
         "seller": seller_wallet,
         "token": Web3.to_checksum_address(amendment.token_address),
-        "amount": int(amendment.amount_base_units),
+        "amount": to_exact_uint256_str(amendment.amount_base_units, field_name="amount"),
         "feeBps": int(amendment.fee_bps),
         "treasury": Web3.to_checksum_address(amendment.treasury_address),
         "deliveryDeadline": int(amendment.delivery_deadline),
@@ -2554,7 +2679,9 @@ async def confirm_amendment_registered(
     try:
         events = contract.events.AgreementAmended().process_receipt(receipt)
     except Exception as exc:
-        raise ValueError(f"Failed to decode AgreementAmended event from receipt: {exc}") from exc
+        raise ValueError(
+            f"Failed to decode AgreementAmended event from receipt: {scrub_rpc_secrets(str(exc))}"
+        ) from exc
 
     if not events:
         raise ValueError("No AgreementAmended event emitted in transaction.")
@@ -2585,7 +2712,9 @@ async def confirm_amendment_registered(
     try:
         auth_ag = contract.functions.getAuthorizedAgreement(uuid_hash_bytes).call()
     except Exception as exc:
-        raise ValueError(f"Failed to read getAuthorizedAgreement() from V3 contract: {exc}") from exc
+        raise ValueError(
+            f"Failed to read getAuthorizedAgreement() from V3 contract: {scrub_rpc_secrets(str(exc))}"
+        ) from exc
 
     if not isinstance(auth_ag, (tuple, list)) or len(auth_ag) != 11:
         raise ValueError("Unexpected response format from contract getAuthorizedAgreement().")
@@ -2724,6 +2853,7 @@ async def create_deadline_extension_challenge(
     if not deal.contract_address or not Web3.is_address(deal.contract_address):
         raise ValueError("Deal is missing valid persisted contract_address.")
 
+    new_deadline = validate_unix_timestamp(new_deadline, field_name="New deadline", allow_zero=False)
     if int(new_deadline) <= int(deal.deadline_ts):
         raise ValueError(f"New deadline ({new_deadline}) must be strictly later than current deadline ({deal.deadline_ts}).")
 
@@ -3082,6 +3212,7 @@ async def get_deadline_extension_payload(
     """
     Retrieve contract-ready payload for CipherTradeEscrowV3.extendDeliveryDeadline.
     """
+    validated_new_deadline = validate_unix_timestamp(new_deadline, field_name="New deadline", allow_zero=False)
     deal = (await db.execute(select(EscrowDeal).where(EscrowDeal.id == deal_id))).scalar_one_or_none()
     if deal is None:
         raise NotFoundError("Deal not found.")
@@ -3108,7 +3239,7 @@ async def get_deadline_extension_payload(
     buyer_consent, seller_consent = await _validate_extension_bilateral_consents(
         db=db,
         deal=deal,
-        new_deadline=int(new_deadline),
+        new_deadline=validated_new_deadline,
         expected_current_deadline=int(deal.deadline_ts),
         buyer_wallet=buyer_wallet,
         seller_wallet=seller_wallet,
@@ -3119,7 +3250,7 @@ async def get_deadline_extension_payload(
     return ContractDeadlineExtensionPayloadResponse(
         deal_id=deal.id,
         chain_deal_id=deal.chain_deal_id,
-        new_deadline=int(new_deadline),
+        new_deadline=validated_new_deadline,
         buyerProof=PartyConsentProofPayload(
             nonce=buyer_consent.nonce,
             deadline=buyer_consent.deadline,
@@ -3149,6 +3280,7 @@ async def execute_or_confirm_deadline_extension(
     CRITICAL: Updates ONLY deadline_ts, strictly preserving original funding agreement_hash and terms.
     """
     clean_tx_hash = _validate_tx_hash(tx_hash)
+    target_deadline = validate_unix_timestamp(new_deadline, field_name="New deadline", allow_zero=False)
 
     conn = await db.connection()
     use_for_update = conn.dialect.name != "sqlite"
@@ -3176,7 +3308,6 @@ async def execute_or_confirm_deadline_extension(
 
     persisted_chain_id = int(deal.chain_id)
     persisted_contract_addr = Web3.to_checksum_address(deal.contract_address)
-    target_deadline = int(new_deadline)
 
     # Idempotency check for already-confirmed extension with exact same tx_hash and target deadline
     existing_by_tx = (
@@ -3270,7 +3401,9 @@ async def execute_or_confirm_deadline_extension(
     try:
         events = contract.events.DeliveryDeadlineExtended().process_receipt(receipt)
     except Exception as exc:
-        raise ValueError(f"Failed to decode DeliveryDeadlineExtended event from receipt: {exc}") from exc
+        raise ValueError(
+            f"Failed to decode DeliveryDeadlineExtended event from receipt: {scrub_rpc_secrets(str(exc))}"
+        ) from exc
 
     if not events:
         raise ValueError("No DeliveryDeadlineExtended event emitted in transaction.")
@@ -3296,7 +3429,7 @@ async def execute_or_confirm_deadline_extension(
     try:
         on_chain_deal = contract.functions.getDeal(int(deal.chain_deal_id)).call()
     except Exception as exc:
-        raise ValueError(f"Failed to read getDeal() from V3 contract: {exc}") from exc
+        raise ValueError(f"Failed to read getDeal() from V3 contract: {scrub_rpc_secrets(str(exc))}") from exc
 
     if not isinstance(on_chain_deal, (tuple, list)) or len(on_chain_deal) != 11:
         raise ValueError("Unexpected response format from V3 getDeal().")

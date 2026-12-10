@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { ShieldCheck, Plus, RefreshCw, AlertCircle, Coins } from 'lucide-react';
+import { useEffect, useState, useCallback } from 'react';
+import { ShieldCheck, RefreshCw, AlertCircle, Coins } from 'lucide-react';
 import { listMyOffers, acceptOffer, rejectOffer } from '../../services/offerService';
 import { OfferCard } from '../../components/OfferCard';
 import { FundEscrowModal } from '../../components/escrow/FundEscrowModal';
@@ -15,11 +15,10 @@ export function BuyerOffers() {
   const [error, setError] = useState<string | null>(null);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
 
-  // Escrow modal state
   const [fundModalOpen, setFundModalOpen] = useState(false);
   const [selectedOffer, setSelectedOffer] = useState<Offer | null>(null);
 
-  const fetchOffers = async () => {
+  const fetchOffers = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
@@ -34,23 +33,22 @@ export function BuyerOffers() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [statusFilter]);
 
   useEffect(() => {
     fetchOffers();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusFilter]);
+  }, [fetchOffers]);
 
   const handleAccept = async (offerId: string) => {
     try {
       setActionLoadingId(offerId);
+      setError(null);
       const updated = await acceptOffer(offerId);
       setOffers((prev) => prev.map((o) => (o.id === offerId ? updated : o)));
-      // Open fund escrow modal immediately
       setSelectedOffer(updated);
       setFundModalOpen(true);
     } catch (err: unknown) {
-      alert(
+      setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
           'Failed to accept offer.'
       );
@@ -62,10 +60,11 @@ export function BuyerOffers() {
   const handleReject = async (offerId: string) => {
     try {
       setActionLoadingId(offerId);
+      setError(null);
       const updated = await rejectOffer(offerId);
       setOffers((prev) => prev.map((o) => (o.id === offerId ? updated : o)));
     } catch (err: unknown) {
-      alert(
+      setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
           'Failed to reject offer.'
       );
@@ -79,11 +78,6 @@ export function BuyerOffers() {
     setFundModalOpen(true);
   };
 
-  const handleOpenManualFund = () => {
-    setSelectedOffer(null);
-    setFundModalOpen(true);
-  };
-
   const tabs: { label: string; value: string }[] = [
     { label: 'All Offers', value: 'all' },
     { label: 'Pending', value: 'pending' },
@@ -93,12 +87,11 @@ export function BuyerOffers() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Received Offers</h1>
           <p className="text-slate-400 text-sm mt-1">
-            Review proposals from sellers and fund smart contract escrow deals.
+            Review seller proposals, exchange EIP-712 consent, and fund V2/V3 escrow deals.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -112,15 +105,15 @@ export function BuyerOffers() {
           </Button>
           <Button
             size="sm"
-            onClick={handleOpenManualFund}
+            disabled
+            title="Select an accepted seller offer below to sign EIP-712 consent and fund escrow."
             leftIcon={<ShieldCheck className="w-4 h-4" />}
           >
-            Fund New Escrow
+            Select Accepted Offer to Fund
           </Button>
         </div>
       </div>
 
-      {/* Filter Tabs */}
       <div className="flex items-center gap-1 border-b border-slate-800 pb-2">
         {tabs.map((tab) => (
           <button
@@ -137,7 +130,6 @@ export function BuyerOffers() {
         ))}
       </div>
 
-      {/* Error state */}
       {error && (
         <div className="p-4 rounded-lg bg-red-950/40 border border-red-500/20 text-red-300 text-sm flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -145,7 +137,6 @@ export function BuyerOffers() {
         </div>
       )}
 
-      {/* Loading state */}
       {loading ? (
         <div className="flex justify-center py-16">
           <Spinner size="lg" />
@@ -163,10 +154,11 @@ export function BuyerOffers() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={handleOpenManualFund}
-              leftIcon={<Plus className="w-4 h-4" />}
+              disabled
+              title="Accept a seller proposal first to create a bilateral EIP-712 escrow agreement."
+              leftIcon={<ShieldCheck className="w-4 h-4" />}
             >
-              Direct Smart Contract Escrow
+              Accept an Offer to Fund Escrow
             </Button>
           }
         />
@@ -186,7 +178,6 @@ export function BuyerOffers() {
         </div>
       )}
 
-      {/* Fund Escrow Modal */}
       <FundEscrowModal
         open={fundModalOpen}
         onClose={() => {
@@ -196,6 +187,11 @@ export function BuyerOffers() {
         offerId={selectedOffer?.id}
         sellerId={selectedOffer?.seller_id}
         amountEth={selectedOffer?.price_eth}
+        tokenSymbol={selectedOffer?.currency || 'ETH'}
+        tokenDecimals={selectedOffer?.token_decimals ?? (selectedOffer?.currency === 'ETH' || !selectedOffer?.currency ? 18 : 6)}
+        tokenAddress={selectedOffer?.token_address ?? undefined}
+        amountBaseUnits={selectedOffer?.price_base_units ?? undefined}
+        dealChainId={selectedOffer?.chain_id ?? undefined}
         deliveryDeadline={selectedOffer?.delivery_deadline}
         terms={selectedOffer?.terms}
         onSuccess={() => {

@@ -2768,3 +2768,280 @@ def test_adv_amend_19_asyncpg_wrapped_cause_classification():
     assert consent_service._is_amendment_version_uniqueness_collision(
         IntegrityError("uq_amendment_deal_version", {}, missing_orig), "postgresql"
     ) is False
+
+
+def test_aud_10_24_01_propose_amendment_request_strict_boundary():
+    """
+    Phase 6.2.2.3.10.27 (AUD-10.24-01 / AUD-10.26-01): ProposeAmendmentRequest
+    enforces StrictInt and database-safe UNIX_TIMESTAMP_MAX (2^63-1) bounds before
+    any service/ABI hashing or persistence runs.
+    """
+    from pydantic import ValidationError
+    from app.core.numeric import UINT256_MAX, UNIX_TIMESTAMP_MAX
+    from app.schemas.consent import ProposeAmendmentRequest
+
+    # Valid boundary & ordinary values
+    assert ProposeAmendmentRequest(delivery_deadline=None).delivery_deadline is None
+    assert ProposeAmendmentRequest(delivery_deadline=1).delivery_deadline == 1
+    assert ProposeAmendmentRequest(delivery_deadline=1900000000).delivery_deadline == 1900000000
+    assert ProposeAmendmentRequest(delivery_deadline=(1 << 31) + 500).delivery_deadline == (1 << 31) + 500
+    assert ProposeAmendmentRequest(delivery_deadline=UNIX_TIMESTAMP_MAX).delivery_deadline == UNIX_TIMESTAMP_MAX
+    assert ProposeAmendmentRequest(token_decimals=None).token_decimals is None
+    assert ProposeAmendmentRequest(token_decimals=0).token_decimals == 0
+    assert ProposeAmendmentRequest(token_decimals=255).token_decimals == 255
+
+    # Invalid delivery_deadline cases: 0, -1, True, False, 1.0, numeric str, UNIX_TIMESTAMP_MAX + 1, UINT256_MAX
+    for bad_dl in (0, -1, True, False, 1.0, "1900000000", UNIX_TIMESTAMP_MAX + 1, UINT256_MAX):
+        with pytest.raises(ValidationError):
+            ProposeAmendmentRequest(delivery_deadline=bad_dl)  # type: ignore[arg-type]
+
+    # Invalid token_decimals cases: True, False, 1.0, "6", -1, 256
+    for bad_dec in (True, False, 1.0, "6", -1, 256):
+        with pytest.raises(ValidationError):
+            ProposeAmendmentRequest(token_decimals=bad_dec)  # type: ignore[arg-type]
+
+
+def test_aud_10_24_01_hash_v3_agreement_terms_uint256_abi_defense():
+    """
+    Phase 6.2.2.3.10.27 (AUD-10.24-01 / AUD-10.26-02): hash_v3_agreement_terms rejects
+    booleans, floats, numeric strings on integer args, and out-of-range deadlines with ValueError.
+    """
+    from app.core.numeric import UINT256_MAX, UNIX_TIMESTAMP_MAX
+    from app.core.token_registry import ETH_SENTINEL_ADDRESS
+
+    base_kwargs = dict(
+        deal_id=str(uuid.uuid4()),
+        agreement_version=1,
+        previous_agreement_hash="0x" + "00" * 32,
+        offer_id=str(uuid.uuid4()),
+        buyer_address=BUYER_ADDR,
+        seller_address=SELLER_ADDR,
+        token_address=ETH_SENTINEL_ADDRESS,
+        amount_base_units="1000000000000000000",
+        fee_bps=250,
+        treasury_address=V3_CONTRACT_ADDR,
+        delivery_deadline=1900000000,
+    )
+
+    h_max = agreement_service.hash_v3_agreement_terms(
+        **{**base_kwargs, "delivery_deadline": UNIX_TIMESTAMP_MAX}
+    )
+    assert h_max.startswith("0x") and len(h_max) == 66
+
+    for field, bad_val in (
+        ("delivery_deadline", 0),
+        ("delivery_deadline", -1),
+        ("delivery_deadline", UNIX_TIMESTAMP_MAX + 1),
+        ("delivery_deadline", UINT256_MAX),
+        ("delivery_deadline", True),
+        ("delivery_deadline", 1900000000.9),
+        ("delivery_deadline", "1900000000"),
+        ("agreement_version", 0),
+        ("agreement_version", UINT256_MAX + 1),
+        ("agreement_version", False),
+        ("agreement_version", 1.5),
+        ("agreement_version", "1"),
+        ("fee_bps", -1),
+        ("fee_bps", 501),
+        ("fee_bps", True),
+        ("fee_bps", 250.5),
+        ("fee_bps", "250"),
+        ("amount_base_units", True),
+        ("amount_base_units", 100.5),
+        ("amount_base_units", -1),
+    ):
+        with pytest.raises(ValueError):
+            agreement_service.hash_v3_agreement_terms(**{**base_kwargs, field: bad_val})
+
+
+@pytest.mark.asyncio
+async def test_aud_10_24_01_service_and_http_amendment_deadline_boundaries(
+    client, db_session, setup_v3_deal
+):
+    """
+    Phase 6.2.2.3.10.27 (AUD-10.24-01 / AUD-10.26-01): Verify HTTP endpoint rejects malformed
+    amendment deadlines with 422 (past int=1 with 400) without HTTP 500 or partial
+    DB writes, and direct service calls enforce the same boundary before hashing.
+    """
+    from app.core.numeric import UINT256_MAX, UNIX_TIMESTAMP_MAX
+
+    deal, buyer, _, _ = setup_v3_deal
+    buyer_tok = create_access_token(subject=str(buyer.id))
+
+    # 1. Direct service calls bypassing Pydantic must reject bad types/bounds before ABI encoding
+    with patch(
+        "app.services.agreement_service.hash_v3_agreement_terms",
+        wraps=agreement_service.hash_v3_agreement_terms,
+    ) as spy_hash:
+        for bad_dl in (True, False, 1.0, "1900000000", 0, -1, UNIX_TIMESTAMP_MAX + 1, UINT256_MAX):
+            with pytest.raises(ValueError):
+                await consent_service.propose_or_create_amendment(
+                    db=db_session,
+                    user=buyer,
+                    deal_id=deal.id,
+                    delivery_deadline=bad_dl,  # type: ignore[arg-type]
+                )
+        for bad_dec in (True, False, 6.0, "6", -1, 256):
+            with pytest.raises(ValueError):
+                await consent_service.propose_or_create_amendment(
+                    db=db_session,
+                    user=buyer,
+                    deal_id=deal.id,
+                    token_decimals=bad_dec,  # type: ignore[arg-type]
+                )
+        # Direct past integer deadline also raises ValueError cleanly
+        with pytest.raises(ValueError, match="future"):
+            await consent_service.propose_or_create_amendment(
+                db=db_session,
+                user=buyer,
+                deal_id=deal.id,
+                delivery_deadline=1,
+            )
+        assert spy_hash.call_count == 0
+
+    # 2. HTTP endpoint boundary matrix (never HTTP 500, zero partial DB rows)
+    with patch(
+        "app.services.agreement_service.hash_v3_agreement_terms",
+        wraps=agreement_service.hash_v3_agreement_terms,
+    ) as spy_hash_http:
+        for bad_payload in (
+            {"delivery_deadline": 0},
+            {"delivery_deadline": -1},
+            {"delivery_deadline": True},
+            {"delivery_deadline": False},
+            {"delivery_deadline": 1.0},
+            {"delivery_deadline": "1900000000"},
+            {"delivery_deadline": UNIX_TIMESTAMP_MAX + 1},
+            {"delivery_deadline": UINT256_MAX},
+            {"token_decimals": True},
+            {"token_decimals": 256},
+        ):
+            r_bad = await client.post(
+                f"/api/v1/escrow/deals/{deal.id}/amendments/propose",
+                json=bad_payload,
+                headers={"Authorization": f"Bearer {buyer_tok}"},
+            )
+            assert r_bad.status_code == 422, f"Expected 422 for {bad_payload}, got {r_bad.status_code}"
+
+        # delivery_deadline=1 passes StrictInt gt=0 and is cleanly rejected as past (400)
+        r_past = await client.post(
+            f"/api/v1/escrow/deals/{deal.id}/amendments/propose",
+            json={"delivery_deadline": 1},
+            headers={"Authorization": f"Bearer {buyer_tok}"},
+        )
+        assert r_past.status_code == 400
+        assert spy_hash_http.call_count == 0
+
+    rows = (
+        await db_session.execute(
+            select(AgreementAmendment).where(AgreementAmendment.deal_id == deal.id)
+        )
+    ).scalars().all()
+    assert rows == []
+
+    # 3. Legitimate amendment succeeds (201)
+    future_dl = int(time.time()) + 86400 * 5
+    r_ok = await client.post(
+        f"/api/v1/escrow/deals/{deal.id}/amendments/propose",
+        json={"delivery_deadline": future_dl},
+        headers={"Authorization": f"Bearer {buyer_tok}"},
+    )
+    assert r_ok.status_code == 201
+    assert r_ok.json()["delivery_deadline"] == future_dl
+    assert r_ok.json()["agreement_version"] == 2
+
+
+@pytest.mark.asyncio
+async def test_aud_10_26_01_bigint_deadline_persistence_workflows(
+    client, db_session, setup_v3_deal
+):
+    """
+    Phase 6.2.2.3.10.27 (AUD-10.26-01): End-to-end DB persistence and query-param boundary
+    verification for timestamps > 2^31-1 up to UNIX_TIMESTAMP_MAX (2^63-1) across both
+    pre-funding amendments and post-funding deadline extensions.
+    """
+    from app.core.numeric import UINT256_MAX, UNIX_TIMESTAMP_MAX
+
+    deal, buyer, _, _ = setup_v3_deal
+    buyer_tok = create_access_token(subject=str(buyer.id))
+
+    # 1. Pre-funding amendment workflow with > 2^31-1 timestamp and near-max / exact UNIX_TIMESTAMP_MAX
+    beyond_int32 = (1 << 31) + 123456
+    r_gt32 = await client.post(
+        f"/api/v1/escrow/deals/{deal.id}/amendments/propose",
+        json={"delivery_deadline": beyond_int32},
+        headers={"Authorization": f"Bearer {buyer_tok}"},
+    )
+    assert r_gt32.status_code == 201
+    assert r_gt32.json()["delivery_deadline"] == beyond_int32
+
+    # Supersede with exact UNIX_TIMESTAMP_MAX - 10 via service & commit on fresh deal
+    near_max = UNIX_TIMESTAMP_MAX - 10
+    deal.agreement_version = 2
+    deal.agreement_hash = r_gt32.json()["agreement_hash"]
+    await db_session.commit()
+
+    r_near = await client.post(
+        f"/api/v1/escrow/deals/{deal.id}/amendments/propose",
+        json={"delivery_deadline": near_max},
+        headers={"Authorization": f"Bearer {buyer_tok}"},
+    )
+    assert r_near.status_code == 201
+    assert r_near.json()["delivery_deadline"] == near_max
+
+    # Advance to funded state and test deadline-extension challenge + query param boundaries
+    deal.on_chain_state = EscrowState.FUNDED
+    deal.chain_deal_id = 77
+    deal.deadline_ts = beyond_int32
+    await db_session.commit()
+
+    # Rejection of oversized / invalid new_deadline on challenge, query payload, and confirm (never 500)
+    for bad_q in (0, -1, "true", "1.5", UNIX_TIMESTAMP_MAX + 1, UINT256_MAX):
+        r_chal_bad = await client.post(
+            f"/api/v1/escrow/deals/{deal.id}/deadline-extension/challenge",
+            json={"new_deadline": bad_q} if not isinstance(bad_q, str) else {"new_deadline": 0},
+            headers={"Authorization": f"Bearer {buyer_tok}"},
+        )
+        assert r_chal_bad.status_code == 422
+
+        r_pay_bad = await client.get(
+            f"/api/v1/escrow/deals/{deal.id}/deadline-extension/contract-payload?new_deadline={bad_q}",
+            headers={"Authorization": f"Bearer {buyer_tok}"},
+        )
+        assert r_pay_bad.status_code == 422
+
+        r_conf_bad = await client.post(
+            f"/api/v1/escrow/deals/{deal.id}/deadline-extension/confirm?new_deadline={bad_q}&tx_hash={'0x' + 'a' * 64}",
+            headers={"Authorization": f"Bearer {buyer_tok}"},
+        )
+        assert r_conf_bad.status_code == 422
+
+    # Valid UNIX_TIMESTAMP_MAX extension challenge persists to BigInteger without OverflowError
+    r_ext_max = await client.post(
+        f"/api/v1/escrow/deals/{deal.id}/deadline-extension/challenge",
+        json={"new_deadline": UNIX_TIMESTAMP_MAX},
+        headers={"Authorization": f"Bearer {buyer_tok}"},
+    )
+    assert r_ext_max.status_code == 200
+    assert int(r_ext_max.json()["message"]["newDeadline"]) == UNIX_TIMESTAMP_MAX
+
+    # Valid query param <= UNIX_TIMESTAMP_MAX reaches service cleanly (409 no consents, never 500)
+    r_pay_miss = await client.get(
+        f"/api/v1/escrow/deals/{deal.id}/deadline-extension/contract-payload?new_deadline={UNIX_TIMESTAMP_MAX}",
+        headers={"Authorization": f"Bearer {buyer_tok}"},
+    )
+    assert r_pay_miss.status_code == 409
+
+    # Direct service guards on get_deadline_extension_payload & execute_or_confirm_deadline_extension
+    with pytest.raises(ValueError):
+        await consent_service.get_deadline_extension_payload(
+            db=db_session, user=buyer, deal_id=deal.id, new_deadline=UNIX_TIMESTAMP_MAX + 1
+        )
+    with pytest.raises(ValueError):
+        await consent_service.execute_or_confirm_deadline_extension(
+            db=db_session,
+            user=buyer,
+            deal_id=deal.id,
+            new_deadline=True,  # type: ignore[arg-type]
+            tx_hash="0x" + "a" * 64,
+        )

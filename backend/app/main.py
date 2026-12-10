@@ -9,11 +9,22 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import get_settings
+from app.config import get_settings, validate_production_settings
+from app.core.blockchain import scrub_rpc_secrets
 from app.routers import health
 from app.api.v1.router import api_router
 
 logger = logging.getLogger(__name__)
+
+
+def _enforce_startup_security() -> None:
+    """Validate runtime settings before app initialization or serving traffic."""
+    settings = get_settings()
+    try:
+        validate_production_settings(settings)
+    except Exception as exc:
+        logger.critical("Startup configuration validation failed: %s", scrub_rpc_secrets(str(exc)))
+        raise
 
 
 def _configure_logging(debug: bool) -> None:
@@ -43,13 +54,15 @@ def _configure_logging(debug: bool) -> None:
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    _enforce_startup_security()
     settings = get_settings()
-    logger.info("CipherTrade API starting — environment=%s", settings.environment)
+    logger.info("CipherTrade API starting — environment=%s", settings.normalized_environment)
     yield
     logger.info("CipherTrade API shutting down")
 
 
 def create_app() -> FastAPI:
+    _enforce_startup_security()
     settings = get_settings()
     _configure_logging(settings.debug)
 

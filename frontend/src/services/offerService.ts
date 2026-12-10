@@ -29,7 +29,10 @@ export async function withdrawOffer(id: string): Promise<Offer> {
   const res = await apiClient.post<Offer>(`/offers/${id}/withdraw`);
   return res.data;
 }
-export async function updateOffer(id: string, data: { price_eth?: number; delivery_deadline?: number; terms?: string }): Promise<Offer> {
+export async function updateOffer(
+  id: string,
+  data: { price_eth?: number; amount?: number; delivery_deadline?: number; terms?: string }
+): Promise<Offer> {
   const res = await apiClient.patch<Offer>(`/offers/${id}`, data);
   return res.data;
 }

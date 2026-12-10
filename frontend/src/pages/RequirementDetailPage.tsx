@@ -4,6 +4,8 @@ import { ArrowLeft, Coins, Clock, Tag, DollarSign, AlertCircle } from 'lucide-re
 import { getRequirement } from '../services/requirementService';
 import { createOffer, listOffersForRequirement, acceptOffer, rejectOffer } from '../services/offerService';
 import { createOrGetConversation } from '../services/conversationService';
+import { listEscrowTokens } from '../services/escrowService';
+import { formatLocalDateInput, parseDecimalToExactBackendFloat } from '../utils/numeric';
 import { Card, CardTitle } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
@@ -12,7 +14,7 @@ import { Spinner } from '../components/ui/Spinner';
 import { OfferCard } from '../components/OfferCard';
 import { FundEscrowModal } from '../components/escrow/FundEscrowModal';
 import { useAuth } from '../context/AuthContext';
-import type { Requirement, Offer } from '../types';
+import type { Requirement, Offer, EscrowToken } from '../types';
 
 export function RequirementDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -20,11 +22,13 @@ export function RequirementDetailPage() {
   const navigate = useNavigate();
   const [req, setReq] = useState<Requirement | null>(null);
   const [offers, setOffers] = useState<Offer[]>([]);
+  const [tokens, setTokens] = useState<EscrowToken[]>([]);
   const [loading, setLoading] = useState(true);
   const [offerModal, setOfferModal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [offerForm, setOfferForm] = useState({ price_eth: '', delivery_deadline: '', terms: '' });
+  const [offerForm, setOfferForm] = useState({ amount: '', delivery_deadline: '', terms: '' });
+  const [minDateStr] = useState(() => formatLocalDateInput(1));
 
   // Escrow funding modal state
   const [fundModalOpen, setFundModalOpen] = useState(false);
@@ -37,20 +41,45 @@ export function RequirementDetailPage() {
 
   useEffect(() => {
     if (!id) return;
-    setLoading(true);
-    getRequirement(id)
-      .then(async (r) => {
+    let active = true;
+
+    async function load() {
+      setLoading(true);
+      try {
+        const [r, tokenRes] = await Promise.all([
+          getRequirement(id!),
+          listEscrowTokens().catch(() => null),
+        ]);
+        if (!active) return;
         setReq(r);
+        if (tokenRes?.tokens) {
+          setTokens(tokenRes.tokens);
+        }
         if (isBuyer && r.buyer_id === user?.id) {
           try {
             const o = await listOffersForRequirement(r.id);
-            setOffers(o.items);
-          } catch {}
+            if (active) setOffers(o.items);
+          } catch {
+            // Non-fatal
+          }
         }
-      })
-      .catch(() => navigate(-1))
-      .finally(() => setLoading(false));
+      } catch {
+        if (active) navigate(-1);
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    load();
+    return () => {
+      active = false;
+    };
   }, [id, isBuyer, navigate, user?.id]);
+
+  const activeSymbol = (req?.currency || 'ETH').toUpperCase();
+  const matchedToken = tokens.find((t) => t.symbol.toUpperCase() === activeSymbol);
+  const activeDecimals = req?.token_decimals ?? matchedToken?.decimals ?? (activeSymbol === 'ETH' ? 18 : 6);
+  const tokenUnavailable = matchedToken ? !matchedToken.is_enabled || !matchedToken.can_fund : false;
 
   async function handleOffer(e: FormEvent) {
     e.preventDefault();
@@ -58,21 +87,40 @@ export function RequirementDetailPage() {
     setSaving(true);
     setError('');
     try {
-      const deadline = new Date(offerForm.delivery_deadline).getTime() / 1000;
+      const { numericValue: numericAmount } = parseDecimalToExactBackendFloat(
+        offerForm.amount,
+        activeDecimals,
+        {
+          allowZero: false,
+          fieldName: 'Offer price',
+        }
+      );
+      const deadline = Math.floor(new Date(offerForm.delivery_deadline).getTime() / 1000);
+      if (!Number.isInteger(deadline) || deadline <= Math.floor(Date.now() / 1000)) {
+        throw new Error('Delivery deadline must be in the future.');
+      }
+
       await createOffer({
         requirement_id: req.id,
-        price_eth: parseFloat(offerForm.price_eth),
-        delivery_deadline: Math.floor(deadline),
+        amount: numericAmount,
+        price_eth: activeSymbol === 'ETH' ? numericAmount : undefined,
+        currency: activeSymbol,
+        token_address: matchedToken?.token_address ?? req.token_address ?? undefined,
+        token_decimals: activeDecimals,
+        delivery_deadline: deadline,
         terms: offerForm.terms,
       });
+
       setOfferModal(false);
-      setOfferForm({ price_eth: '', delivery_deadline: '', terms: '' });
-      // Refresh offers if seller or owner
-      const o = await listOffersForRequirement(req.id);
-      setOffers(o.items);
+      setOfferForm({ amount: '', delivery_deadline: '', terms: '' });
+      if (isOwner) {
+        const o = await listOffersForRequirement(req.id);
+        setOffers(o.items);
+      }
     } catch (err: unknown) {
       setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
+          (err as Error)?.message ??
           'Failed to submit offer.'
       );
     } finally {
@@ -85,11 +133,10 @@ export function RequirementDetailPage() {
       setActionLoadingId(offerId);
       const updated = await acceptOffer(offerId);
       setOffers((prev) => prev.map((o) => (o.id === offerId ? updated : o)));
-      // Open fund modal immediately for the accepted offer
       setSelectedOfferForFunding(updated);
       setFundModalOpen(true);
     } catch (err: unknown) {
-      alert(
+      setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
           'Failed to accept offer.'
       );
@@ -104,7 +151,7 @@ export function RequirementDetailPage() {
       const updated = await rejectOffer(offerId);
       setOffers((prev) => prev.map((o) => (o.id === offerId ? updated : o)));
     } catch (err: unknown) {
-      alert(
+      setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
           'Failed to reject offer.'
       );
@@ -124,15 +171,18 @@ export function RequirementDetailPage() {
       const conv = await createOrGetConversation({ recipient_id: req.buyer_id });
       const prefix = user?.primary_role === 'seller' ? '/seller' : '/buyer';
       navigate(`${prefix}/conversations/${conv.id}`);
-    } catch {}
+    } catch {
+      // Ignore navigation errors
+    }
   }
 
-  if (loading)
+  if (loading) {
     return (
       <div className="flex justify-center py-20">
         <Spinner size="lg" />
       </div>
     );
+  }
   if (!req) return null;
 
   return (
@@ -145,10 +195,20 @@ export function RequirementDetailPage() {
         Back
       </button>
 
+      {error && !offerModal && (
+        <div className="flex items-start gap-2 text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded px-3 py-2">
+          <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+          <span>{error}</span>
+        </div>
+      )}
+
       <Card>
         <div className="flex items-start justify-between gap-4 mb-4">
           <CardTitle className="text-xl">{req.title}</CardTitle>
-          <Badge variant={req.status === 'active' ? 'success' : 'default'}>{req.status}</Badge>
+          <div className="flex items-center gap-2">
+            <Badge variant="info">{activeSymbol}</Badge>
+            <Badge variant={req.status === 'active' ? 'success' : 'default'}>{req.status}</Badge>
+          </div>
         </div>
         <p className="text-slate-300 leading-relaxed mb-5">{req.description}</p>
         <div className="flex flex-wrap gap-4 text-sm">
@@ -166,10 +226,10 @@ export function RequirementDetailPage() {
             <span className="flex items-center gap-1.5 text-slate-400">
               <DollarSign className="w-4 h-4 text-cyan-400" />
               {req.budget_min != null && req.budget_max != null
-                ? `Budget: ${req.budget_min}–${req.budget_max} ETH`
+                ? `Budget: ${req.budget_min}–${req.budget_max} ${activeSymbol}`
                 : req.budget_min != null
-                ? `Min: ${req.budget_min} ETH`
-                : `Max: ${req.budget_max} ETH`}
+                  ? `Min: ${req.budget_min} ${activeSymbol}`
+                  : `Max: ${req.budget_max} ${activeSymbol}`}
             </span>
           )}
           <span className="flex items-center gap-1.5 text-slate-400">
@@ -177,10 +237,25 @@ export function RequirementDetailPage() {
             Posted {new Date(req.created_at).toLocaleDateString()}
           </span>
         </div>
+
+        {tokenUnavailable && (
+          <div className="mt-4 p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/30 text-amber-300 text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              Asset {activeSymbol} is currently unavailable for funding on chain {matchedToken?.chain_id}
+              {matchedToken?.verification_failure_reason ? `: ${matchedToken.verification_failure_reason}` : '.'}
+            </span>
+          </div>
+        )}
+
         {isSeller && req.status === 'active' && (
           <div className="flex gap-3 mt-6">
-            <Button leftIcon={<Coins className="w-4 h-4" />} onClick={() => setOfferModal(true)}>
-              Submit Offer
+            <Button
+              leftIcon={<Coins className="w-4 h-4" />}
+              disabled={tokenUnavailable}
+              onClick={() => setOfferModal(true)}
+            >
+              Submit Offer ({activeSymbol})
             </Button>
             <Button variant="secondary" onClick={handleMessage}>
               Message Buyer
@@ -209,7 +284,7 @@ export function RequirementDetailPage() {
       )}
 
       {/* Submit Offer Modal */}
-      <Modal open={offerModal} onClose={() => setOfferModal(false)} title="Submit an Offer" size="md">
+      <Modal open={offerModal} onClose={() => setOfferModal(false)} title={`Submit Offer (${activeSymbol})`} size="md">
         <form onSubmit={handleOffer} className="space-y-4">
           {error && (
             <div className="flex items-start gap-2 text-sm text-red-400 bg-red-500/10 border border-red-500/20 rounded px-3 py-2">
@@ -218,15 +293,16 @@ export function RequirementDetailPage() {
             </div>
           )}
           <div>
-            <label className="block text-sm font-medium text-slate-300 mb-1.5">Price (ETH) *</label>
+            <label className="block text-sm font-medium text-slate-300 mb-1.5">
+              Price ({activeSymbol}, max {activeDecimals} decimals) *
+            </label>
             <input
-              type="number"
-              value={offerForm.price_eth}
-              onChange={(e) => setOfferForm((f) => ({ ...f, price_eth: e.target.value }))}
+              type="text"
+              inputMode="decimal"
+              value={offerForm.amount}
+              onChange={(e) => setOfferForm((f) => ({ ...f, amount: e.target.value }))}
               required
-              min="0.001"
-              step="0.001"
-              placeholder="0.1"
+              placeholder={activeSymbol === 'ETH' ? '0.1' : '100.00'}
               className="w-full px-3 py-2.5 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 transition-all"
               style={{ background: 'rgba(15,32,68,0.8)', border: '1px solid rgba(59,130,246,0.2)' }}
             />
@@ -238,7 +314,7 @@ export function RequirementDetailPage() {
               value={offerForm.delivery_deadline}
               onChange={(e) => setOfferForm((f) => ({ ...f, delivery_deadline: e.target.value }))}
               required
-              min={new Date(Date.now() + 86400000).toISOString().split('T')[0]}
+              min={minDateStr}
               className="w-full px-3 py-2.5 rounded-lg text-slate-100 focus:outline-none focus:ring-2 transition-all"
               style={{
                 background: 'rgba(15,32,68,0.8)',
@@ -248,19 +324,19 @@ export function RequirementDetailPage() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-slate-300 mb-1.5">Terms & Proposal *</label>
+            <label className="block text-sm font-medium text-slate-300 mb-1.5">Proposal Terms *</label>
             <textarea
               value={offerForm.terms}
               onChange={(e) => setOfferForm((f) => ({ ...f, terms: e.target.value }))}
               required
               minLength={10}
               rows={4}
-              placeholder="Describe what you'll deliver, your approach, and any conditions…"
-              className="w-full px-3 py-2.5 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 resize-y transition-all"
+              placeholder="Describe deliverables, milestones, and acceptance criteria..."
+              className="w-full px-3 py-2.5 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 transition-all resize-none"
               style={{ background: 'rgba(15,32,68,0.8)', border: '1px solid rgba(59,130,246,0.2)' }}
             />
           </div>
-          <div className="flex justify-end gap-3 pt-2">
+          <div className="flex gap-3 justify-end pt-2">
             <Button variant="secondary" type="button" onClick={() => setOfferModal(false)}>
               Cancel
             </Button>
@@ -271,24 +347,29 @@ export function RequirementDetailPage() {
         </form>
       </Modal>
 
-      {/* Escrow Smart Contract Funding Modal */}
-      {selectedOfferForFunding && (
-        <FundEscrowModal
-          open={fundModalOpen}
-          onClose={() => {
-            setFundModalOpen(false);
-            setSelectedOfferForFunding(null);
-          }}
-          offerId={selectedOfferForFunding.id}
-          sellerId={selectedOfferForFunding.seller_id}
-          amountEth={selectedOfferForFunding.price_eth}
-          deliveryDeadline={selectedOfferForFunding.delivery_deadline}
-          terms={selectedOfferForFunding.terms}
-          onSuccess={(result) => {
-            console.log('Escrow successfully funded on-chain:', result);
-          }}
-        />
-      )}
+      {/* Fund Escrow Modal */}
+      <FundEscrowModal
+        open={fundModalOpen}
+        onClose={() => {
+          setFundModalOpen(false);
+          setSelectedOfferForFunding(null);
+        }}
+        offerId={selectedOfferForFunding?.id}
+        sellerId={selectedOfferForFunding?.seller_id}
+        amountEth={selectedOfferForFunding?.price_eth}
+        tokenSymbol={selectedOfferForFunding?.currency || activeSymbol}
+        tokenDecimals={selectedOfferForFunding?.token_decimals ?? activeDecimals}
+        tokenAddress={selectedOfferForFunding?.token_address ?? matchedToken?.token_address ?? undefined}
+        amountBaseUnits={selectedOfferForFunding?.price_base_units ?? undefined}
+        dealChainId={selectedOfferForFunding?.chain_id ?? undefined}
+        deliveryDeadline={selectedOfferForFunding?.delivery_deadline}
+        terms={selectedOfferForFunding?.terms}
+        onSuccess={() => {
+          if (req) {
+            listOffersForRequirement(req.id).then((o) => setOffers(o.items)).catch(() => {});
+          }
+        }}
+      />
     </div>
   );
 }

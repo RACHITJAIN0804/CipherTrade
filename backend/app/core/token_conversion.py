@@ -22,6 +22,8 @@ from app.core.numeric import (
     decimal_to_base_units_str as _dec_to_base_units,
     validate_base_units_str,
 )
+
+JS_MAX_SAFE_INTEGER = (1 << 53) - 1
 from app.core.token_registry import TokenMetadata, get_token_registry
 
 
@@ -32,19 +34,54 @@ class ConversionError(ValueError):
 
 class BaseUnitStr(str):
     """
-    Exact base-unit string representation that preserves string typing while
-    supporting integer equality comparisons in tests and contracts.
+    Exact base-10 decimal string representation for uint256 token base units.
+    Inherits standard string equality and hashing so Python equality/hash invariants
+    are preserved and booleans or ints never silently compare equal to strings.
     """
-    def __eq__(self, other: Any) -> bool:
-        if isinstance(other, int):
-            try:
-                return int(self) == other
-            except (ValueError, TypeError):
-                return False
-        return super().__eq__(other)
+    pass
 
-    def __hash__(self) -> int:
-        return super().__hash__()
+
+def to_exact_uint256_str(value: Any, field_name: str = "amount") -> BaseUnitStr:
+    """
+    Convert an exact uint256 integer or canonical decimal string into BaseUnitStr.
+    Rejects floats, booleans, negative values, scientific notation, and out-of-range uint256 values.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} cannot be a boolean.")
+    if isinstance(value, float):
+        raise ValueError(f"{field_name} cannot be a float; pass int or exact base-10 string.")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"{field_name} cannot be negative: {value}")
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value
+    else:
+        raise ValueError(f"{field_name} must be an int or exact base-10 string, got {type(value).__name__}")
+
+    try:
+        validated = validate_base_units_str(raw, field_name=field_name, allow_none=False)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    assert validated is not None
+    return BaseUnitStr(validated)
+
+
+def sanitize_eip712_uint256_field(
+    value: Any,
+    field_name: str,
+    *,
+    always_str: bool = False,
+) -> Union[BaseUnitStr, int]:
+    """
+    Validate an EIP-712 uint256 value and preserve JS precision safety.
+    Returns BaseUnitStr whenever always_str=True or value > JS_MAX_SAFE_INTEGER.
+    """
+    exact = to_exact_uint256_str(value, field_name=field_name)
+    int_val = int(exact)
+    if always_str or int_val > JS_MAX_SAFE_INTEGER:
+        return exact
+    return int_val
 
 
 def to_base_units(

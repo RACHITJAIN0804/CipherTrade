@@ -14,11 +14,22 @@ from httpx import AsyncClient, ASGITransport
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
 import app.core.database as _db_module
+from app.core import blockchain as _blockchain_module
+from app.core import token_registry as _token_registry_module
 from app.core.database import Base, get_db
 from app.main import create_app
 
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_v3_caches():
+    """Ensure token registry and V3 on-chain parity caches never leak across tests."""
+    _blockchain_module.clear_v3_parity_cache()
+    yield
+    _blockchain_module.clear_v3_parity_cache()
+    _token_registry_module._registry_instance = None
 
 
 @pytest_asyncio.fixture(scope="function")

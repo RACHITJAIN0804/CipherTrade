@@ -98,7 +98,7 @@ def v3_deployment():
     repo_root = Path(__file__).resolve().parent.parent.parent
     v3_artifact_path = repo_root / "contracts" / "out" / "CipherTradeEscrowV3.sol" / "CipherTradeEscrowV3.json"
     usdc_artifact_path = repo_root / "contracts" / "out" / "CipherTradeEscrowV3.t.sol" / "MockUSDC.json"
-    usdt_artifact_path = repo_root / "contracts" / "out" / "CipherTradeEscrowV3.t.sol" / "MockUSDT.json"
+    usdt_artifact_path = repo_root / "contracts" / "out" / "MockUSDT.sol" / "MockUSDT.json"
 
     with open(v3_artifact_path, encoding="utf-8") as f:
         v3_artifact = json.load(f)

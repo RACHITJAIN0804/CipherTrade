@@ -5,6 +5,8 @@ import logging
 import uuid
 from decimal import Decimal
 
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
@@ -12,13 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from web3 import Web3
 
 from app.config import get_settings
-from app.core.blockchain import get_escrow_contract, get_web3
+from app.core.blockchain import get_escrow_contract, get_web3, scrub_rpc_secrets
 from app.core.database import get_db
+from app.core.numeric import UNIX_TIMESTAMP_MAX
+from app.core.token_registry import TokenConfigurationError, TokenRegistryError, UnsupportedChainError
 from app.models.models import EscrowDeal, EscrowState, Offer, OfferStatus, User
 from app.schemas.escrow import (
     CanonicalAgreementResponse,
     EscrowDealCreate,
     EscrowDealRead,
+    EscrowTokenListResponse,
     EscrowTransactionRead,
     PaginatedEscrowDeals,
     VerifyFundingRequest,
@@ -54,6 +59,42 @@ async def contract_info(_: User = Depends(get_current_user)) -> dict:
     The frontend uses this to construct fundDeal() call data for MetaMask.
     """
     return escrow_service.get_contract_info()
+
+
+@router.get(
+    "/tokens",
+    response_model=EscrowTokenListResponse,
+    summary="List chain-scoped V3 supported token registry metadata",
+)
+async def list_escrow_tokens(
+    chain_id: Optional[int] = Query(
+        None,
+        description="Target EIP-155 chain ID (defaults to configured backend CHAIN_ID).",
+    ),
+    _: User = Depends(get_current_user),
+) -> EscrowTokenListResponse:
+    """
+    Return authoritative, chain-scoped token registry metadata for the requested
+    or configured blockchain network without exposing secrets or RPC URLs.
+    """
+    try:
+        payload = escrow_service.get_tokens_for_chain(chain_id=chain_id)
+        return EscrowTokenListResponse.model_validate(payload)
+    except UnsupportedChainError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=scrub_rpc_secrets(str(exc)),
+        ) from exc
+    except (TokenConfigurationError, TokenRegistryError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=scrub_rpc_secrets(str(exc)),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=scrub_rpc_secrets(str(exc)),
+        ) from exc
 
 
 @router.post(
@@ -135,6 +176,12 @@ def format_escrow_transaction(deal: EscrowDeal) -> EscrowTransactionRead:
     seller_name = deal.seller.display_name if deal.seller else None
     seller_wallet = deal.seller.wallet_address if deal.seller else None
 
+    raw_amount_base_units = getattr(deal, "amount_base_units", None)
+    if raw_amount_base_units is not None and not isinstance(raw_amount_base_units, str):
+        if isinstance(raw_amount_base_units, (float, bool)):
+            raise ValueError("Escrow deal amount_base_units cannot be a float or bool.")
+        raw_amount_base_units = str(raw_amount_base_units)
+
     return EscrowTransactionRead(
         id=deal.id,
         offer_id=deal.offer_id,
@@ -143,6 +190,15 @@ def format_escrow_transaction(deal: EscrowDeal) -> EscrowTransactionRead:
         chain_deal_id=deal.chain_deal_id,
         fund_tx_hash=deal.fund_tx_hash,
         amount_eth=float(deal.amount_eth),
+        chain_id=getattr(deal, "chain_id", None),
+        token_address=getattr(deal, "token_address", None),
+        token_symbol=getattr(deal, "token_symbol", None),
+        token_decimals=getattr(deal, "token_decimals", None),
+        amount_base_units=raw_amount_base_units,
+        fee_bps=getattr(deal, "fee_bps", None),
+        treasury_address=getattr(deal, "treasury_address", None),
+        agreement_version=getattr(deal, "agreement_version", None),
+        previous_agreement_hash=getattr(deal, "previous_agreement_hash", None),
         deadline_ts=deal.deadline_ts,
         agreement_hash=deal.agreement_hash,
         on_chain_state=deal.on_chain_state,
@@ -306,7 +362,11 @@ async def verify_funding(
     Independently verify an on-chain fundDeal transaction receipt and event logs.
     Only the buyer can verify funding for their deal.
     """
-    result = await db.execute(select(EscrowDeal).where(EscrowDeal.id == deal_id))
+    result = await db.execute(
+        select(EscrowDeal)
+        .where(EscrowDeal.id == deal_id)
+        .options(selectinload(EscrowDeal.offer))
+    )
     deal = result.scalar_one_or_none()
     if deal is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Deal not found.")
@@ -457,6 +517,8 @@ async def get_offer_consent_status(
 
     try:
         return await consent_service.get_consent_status(db, offer_id)
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -479,6 +541,8 @@ async def get_deal_consent_status(
 
     try:
         return await consent_service.get_consent_status(db, deal.offer_id, deal_id=deal.id)
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -497,6 +561,8 @@ async def request_offer_consent_challenge(
         return await consent_service.create_consent_challenge(
             db, user=current_user, offer_id=offer_id
         )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except consent_service.ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except PermissionError as exc:
@@ -525,6 +591,8 @@ async def request_deal_consent_challenge(
         return await consent_service.create_consent_challenge(
             db, user=current_user, offer_id=deal.offer_id, deal_id=deal.id
         )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except consent_service.ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except PermissionError as exc:
@@ -552,6 +620,8 @@ async def verify_offer_consent(
             nonce=data.nonce,
             signature=data.signature,
         )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except consent_service.ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except PermissionError as exc:
@@ -586,6 +656,8 @@ async def verify_deal_consent(
             signature=data.signature,
             deal_id=deal.id,
         )
+    except consent_service.ConfigurationError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
     except consent_service.ConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except PermissionError as exc:
@@ -863,7 +935,7 @@ async def verify_deadline_extension_consent(
 )
 async def get_deadline_extension_payload(
     deal_id: uuid.UUID,
-    new_deadline: int = Query(..., description="Target new deadline timestamp"),
+    new_deadline: int = Query(..., gt=0, le=UNIX_TIMESTAMP_MAX, description="Target new deadline timestamp"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ContractDeadlineExtensionPayloadResponse:
@@ -893,7 +965,7 @@ async def get_deadline_extension_payload(
 )
 async def confirm_deadline_extension(
     deal_id: uuid.UUID,
-    new_deadline: int = Query(..., description="Executed new deadline timestamp"),
+    new_deadline: int = Query(..., gt=0, le=UNIX_TIMESTAMP_MAX, description="Executed new deadline timestamp"),
     tx_hash: str = Query(..., description="On-chain extension transaction hash"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

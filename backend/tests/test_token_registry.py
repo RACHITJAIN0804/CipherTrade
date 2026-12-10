@@ -351,3 +351,74 @@ def test_refresh_registry_resets_verification(registry: TokenRegistry):
 
     registry.refresh_registry()
     assert registry.get_token(CHAIN_ID_ANVIL, "ETH").trust_level == TrustLevel.CONFIGURED
+
+
+# ── 6. Sepolia V3 Contract Resolution & Hardened ABI Exposure ────────────────
+
+def test_get_escrow_v3_contract_resolves_sepolia_without_anvil_fallback(monkeypatch):
+    """Sepolia (11155111) resolves only sepolia_escrow_v3_contract_address and fails closed."""
+    from app.core import blockchain
+
+    sepolia_v3 = "0x0165878A594ca255338adfa4d48449f69242Eb8F"
+    anvil_v3 = "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0"
+
+    sepolia_settings = Settings(
+        chain_id=CHAIN_ID_SEPOLIA,
+        escrow_v3_contract_address=anvil_v3,
+        anvil_escrow_v3_contract_address=anvil_v3,
+        sepolia_escrow_v3_contract_address=sepolia_v3,
+    )
+    monkeypatch.setattr(blockchain, "get_settings", lambda: sepolia_settings)
+
+    mock_w3 = MagicMock()
+    mock_w3.eth.contract.side_effect = lambda address, abi: {"address": address, "abi": abi}
+
+    contract = blockchain.get_escrow_v3_contract(w3=mock_w3)
+    assert contract is not None
+    assert contract["address"] == Web3.to_checksum_address(sepolia_v3)
+
+    # Missing Sepolia V3 address must NOT fall back to Anvil/generic V3 address
+    missing_sepolia_settings = Settings(
+        chain_id=CHAIN_ID_SEPOLIA,
+        escrow_v3_contract_address=anvil_v3,
+        anvil_escrow_v3_contract_address=anvil_v3,
+        sepolia_escrow_v3_contract_address=None,
+    )
+    monkeypatch.setattr(blockchain, "get_settings", lambda: missing_sepolia_settings)
+    assert blockchain.get_escrow_v3_contract(w3=mock_w3) is None
+
+
+def test_get_escrow_v3_contract_resolves_anvil_and_explicit_chain_override(monkeypatch):
+    """Anvil (31337) and explicit chain_id overrides resolve the expected V3 address."""
+    from app.core import blockchain
+
+    sepolia_v3 = "0x0165878A594ca255338adfa4d48449f69242Eb8F"
+    anvil_v3 = "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0"
+
+    dual_settings = Settings(
+        chain_id=CHAIN_ID_ANVIL,
+        escrow_v3_contract_address=None,
+        anvil_escrow_v3_contract_address=anvil_v3,
+        sepolia_escrow_v3_contract_address=sepolia_v3,
+    )
+    monkeypatch.setattr(blockchain, "get_settings", lambda: dual_settings)
+
+    mock_w3 = MagicMock()
+    mock_w3.eth.contract.side_effect = lambda address, abi: {"address": address, "abi": abi}
+
+    anvil_contract = blockchain.get_escrow_v3_contract(w3=mock_w3)
+    assert anvil_contract["address"] == Web3.to_checksum_address(anvil_v3)
+
+    sepolia_contract = blockchain.get_escrow_v3_contract(w3=mock_w3, chain_id=CHAIN_ID_SEPOLIA)
+    assert sepolia_contract["address"] == Web3.to_checksum_address(sepolia_v3)
+
+
+def test_v3_compiled_abi_exposes_g10_custom_errors():
+    """Dynamic V3 ABI loading exposes newly added G-10 immutability custom errors."""
+    from app.core.blockchain import load_v3_contract_abi
+
+    abi = load_v3_contract_abi()
+    assert abi is not None
+    error_names = {entry.get("name") for entry in abi if entry.get("type") == "error"}
+    for required_err in ("TokenImmutable", "FeeBpsImmutable", "TreasuryImmutable", "TokenNotAllowed"):
+        assert required_err in error_names

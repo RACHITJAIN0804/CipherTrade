@@ -19,8 +19,13 @@ import { Card } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
 import { Spinner } from '../../components/ui/Spinner';
 import { EmptyState } from '../../components/ui/EmptyState';
-import { ESCROW_CONTRACT_ADDRESS, ESCROW_CHAIN_ID } from '../../config/contracts';
-import { listSellerDeals } from '../../services/escrowService';
+import { resolveConfiguredContractAddress } from '../../config/contracts';
+import {
+  buildEscrowDealDisplayModel,
+  formatDealDeadlineDisplay,
+  isUnixDeadlinePassed,
+  listSellerDeals,
+} from '../../services/escrowService';
 import { useWallet } from '../../context/WalletContext';
 import type { EscrowTransaction, EscrowState } from '../../types';
 
@@ -35,13 +40,20 @@ const STATUS_FILTERS: { label: string; value: EscrowState | 'ALL' }[] = [
 ];
 
 export function SellerTransactions() {
-  const { account, isConnected, isCorrectNetwork, formatAddress } = useWallet();
+  const {
+    account,
+    chainId,
+    defaultChainId,
+    networkName,
+    isConnected,
+    isSupportedNetwork,
+    formatAddress,
+  } = useWallet();
 
-  // Modals state
+  const [nowSeconds, setNowSeconds] = useState<number>(() => Math.floor(Date.now() / 1000));
   const [selectedDeal, setSelectedDeal] = useState<EscrowTransaction | null>(null);
   const [detailModalOpen, setDetailModalOpen] = useState(false);
 
-  // Transaction list state
   const [deals, setDeals] = useState<EscrowTransaction[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -49,22 +61,25 @@ export function SellerTransactions() {
   const [pageSize] = useState(10);
   const [totalDeals, setTotalDeals] = useState(0);
   const [selectedFilter, setSelectedFilter] = useState<EscrowState | 'ALL'>('ALL');
-
-  // Advanced Tools Toggle
   const [showExplorer, setShowExplorer] = useState(false);
+
+  const activeChainId = chainId ?? defaultChainId;
+  const activeV3Addr = resolveConfiguredContractAddress('v3', activeChainId);
+  const activeV2Addr = resolveConfiguredContractAddress('v2', activeChainId);
+  const primarySummaryAddr = activeV3Addr || activeV2Addr || resolveConfiguredContractAddress('v1', activeChainId);
 
   const fetchDeals = useCallback(async () => {
     try {
       setLoading(true);
       setError(null);
-      const params = {
+      const response = await listSellerDeals({
         page: currentPage,
         page_size: pageSize,
         deal_state: selectedFilter === 'ALL' ? undefined : selectedFilter,
-      };
-      const response = await listSellerDeals(params);
+      });
       setDeals(response.items);
       setTotalDeals(response.total);
+      setNowSeconds(Math.floor(Date.now() / 1000));
     } catch (err: unknown) {
       setError(
         (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
@@ -103,7 +118,7 @@ export function SellerTransactions() {
       case 'RESOLVED':
         return <Badge variant="success">RESOLVED</Badge>;
       default:
-        return <Badge variant="warning">PENDING</Badge>;
+        return <Badge variant="warning">PRE-FUNDING</Badge>;
     }
   };
 
@@ -111,37 +126,36 @@ export function SellerTransactions() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-white tracking-tight">Seller Escrow Transactions</h1>
           <p className="text-slate-400 text-sm mt-1">
-            Monitor incoming escrow payments, manage delivery fulfillment, and withdraw earned ETH funds.
+            Monitor incoming multi-token escrow deals, negotiate amendments/extensions, and withdraw released payments.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => fetchDeals()}
-            disabled={loading}
-            leftIcon={<RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />}
-          >
-            Refresh
-          </Button>
-        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => fetchDeals()}
+          disabled={loading}
+          leftIcon={<RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />}
+        >
+          Refresh
+        </Button>
       </div>
 
-      {/* Contract & Network Status Summary Cards */}
+      {/* Contract & Network Summary Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-lg bg-blue-500/10 border border-blue-500/20 flex items-center justify-center text-blue-400 shrink-0">
             <Shield className="w-5 h-5" />
           </div>
           <div className="truncate">
-            <span className="text-xs text-slate-400 block">Smart Contract</span>
-            <span className="font-mono text-xs text-cyan-400 font-semibold truncate block" title={ESCROW_CONTRACT_ADDRESS}>
-              {formatAddress(ESCROW_CONTRACT_ADDRESS)}
+            <span className="text-xs text-slate-400 block">
+              {activeV3Addr ? 'Active V3 Escrow Contract' : activeV2Addr ? 'Active V2 Contract' : 'Legacy V1 Contract'}
+            </span>
+            <span className="font-mono text-xs text-cyan-400 font-semibold truncate block" title={primarySummaryAddr}>
+              {primarySummaryAddr ? formatAddress(primarySummaryAddr) : 'Not Configured'}
             </span>
           </div>
         </Card>
@@ -151,9 +165,9 @@ export function SellerTransactions() {
             <Lock className="w-5 h-5" />
           </div>
           <div>
-            <span className="text-xs text-slate-400 block">Blockchain Network</span>
+            <span className="text-xs text-slate-400 block">Active Wallet Network</span>
             <span className="text-xs text-white font-semibold block">
-              Anvil Local (Chain {ESCROW_CHAIN_ID})
+              {isConnected ? networkName : `Default Chain ${defaultChainId}`}
             </span>
           </div>
         </Card>
@@ -161,7 +175,7 @@ export function SellerTransactions() {
         <Card className="flex items-center gap-3">
           <div
             className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
-              isConnected && isCorrectNetwork
+              isConnected && isSupportedNetwork
                 ? 'bg-green-500/10 border border-green-500/20 text-green-400'
                 : 'bg-amber-500/10 border border-amber-500/20 text-amber-400'
             }`}
@@ -177,13 +191,13 @@ export function SellerTransactions() {
         </Card>
       </div>
 
-      {/* Pull Payment Explainer Banner */}
+      {/* Pull Payment Banner */}
       <div className="p-4 rounded-xl bg-cyan-950/20 border border-cyan-500/20 flex items-start gap-3">
         <Info className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" />
         <div className="text-sm space-y-1 text-slate-300">
           <p className="font-medium text-white">Pull-Payment Security Architecture</p>
           <p className="text-xs text-slate-400 leading-relaxed">
-            The CipherTrade escrow contract implements a secure pull-payment pattern. When a buyer confirms delivery, the state updates to <code className="text-cyan-400 font-mono">CONFIRMED</code>. As the seller, you must click <strong>Withdraw Payment</strong> in the transaction details to transfer the ETH directly into your wallet.
+            When a buyer confirms delivery, status becomes <code className="text-cyan-400 font-mono">CONFIRMED</code>. Click <strong>Withdraw Payment</strong> in transaction details to claim net ETH/USDC/USDT directly to your wallet.
           </p>
         </div>
       </div>
@@ -209,7 +223,6 @@ export function SellerTransactions() {
         ))}
       </div>
 
-      {/* Error Banner */}
       {error && (
         <div className="p-4 rounded-xl bg-red-950/40 border border-red-500/20 text-red-300 text-sm flex items-center gap-3">
           <AlertCircle className="w-5 h-5 shrink-0" />
@@ -230,16 +243,12 @@ export function SellerTransactions() {
               title="No Escrow Transactions Found"
               description={
                 selectedFilter === 'ALL'
-                  ? 'No buyers have funded escrow deals for your offers yet. Once a buyer funds an accepted offer, it will appear here.'
+                  ? 'No buyers have created escrow deals for your offers yet.'
                   : `No escrow transactions currently in "${selectedFilter}" status.`
               }
               action={
                 selectedFilter !== 'ALL' ? (
-                  <Button
-                    variant="ghost"
-                    onClick={() => setSelectedFilter('ALL')}
-                    size="sm"
-                  >
+                  <Button variant="ghost" onClick={() => setSelectedFilter('ALL')} size="sm">
                     Clear Filter
                   </Button>
                 ) : undefined
@@ -253,7 +262,7 @@ export function SellerTransactions() {
                 <tr>
                   <th className="py-3 px-4">Deal / Item</th>
                   <th className="py-3 px-4">Buyer</th>
-                  <th className="py-3 px-4">Amount</th>
+                  <th className="py-3 px-4">Amount & Version</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Deadline</th>
                   <th className="py-3 px-4 text-right">Actions</th>
@@ -261,15 +270,13 @@ export function SellerTransactions() {
               </thead>
               <tbody className="divide-y divide-slate-800/60 text-xs">
                 {deals.map((deal) => {
-                  const isPassed = Math.floor(Date.now() / 1000) > deal.deadline_ts;
-                  const deadlineDate = new Date(deal.deadline_ts * 1000);
+                  const display = buildEscrowDealDisplayModel(deal);
+                  const isPassed = isUnixDeadlinePassed(nowSeconds, deal);
+                  const deadlineLabel = formatDealDeadlineDisplay(deal, 'date');
                   const isReadyToWithdraw = deal.on_chain_state === 'CONFIRMED';
 
                   return (
-                    <tr
-                      key={deal.id}
-                      className="hover:bg-slate-800/30 transition-colors group"
-                    >
+                    <tr key={deal.id} className="hover:bg-slate-800/30 transition-colors group">
                       <td className="py-3.5 px-4">
                         <div className="space-y-1">
                           <p className="font-semibold text-white group-hover:text-cyan-300 transition-colors">
@@ -277,43 +284,36 @@ export function SellerTransactions() {
                           </p>
                           <div className="flex items-center gap-2 text-[11px] text-slate-400 font-mono">
                             <span>ID: {deal.id.slice(0, 8)}...</span>
-                            {deal.chain_deal_id !== null && (
-                              <span className="text-cyan-400 font-semibold">
-                                #{deal.chain_deal_id}
-                              </span>
+                            {display.chainDealIdExact !== null && (
+                              <span className="text-cyan-400 font-semibold">#{display.chainDealIdExact}</span>
                             )}
+                            {display.chainId && <span>Chain {display.chainId}</span>}
                           </div>
                         </div>
                       </td>
                       <td className="py-3.5 px-4">
                         <div className="space-y-0.5">
-                          <p className="font-medium text-slate-200">
-                            {deal.buyer_display_name || 'Buyer'}
-                          </p>
+                          <p className="font-medium text-slate-200">{deal.buyer_display_name || 'Buyer'}</p>
                           <p className="font-mono text-[11px] text-slate-400">
-                            {deal.buyer_wallet_address
-                              ? formatAddress(deal.buyer_wallet_address)
-                              : 'No wallet registered'}
+                            {deal.buyer_wallet_address ? formatAddress(deal.buyer_wallet_address) : 'No wallet registered'}
                           </p>
                         </div>
                       </td>
-                      <td className="py-3.5 px-4 font-semibold text-white">
-                        {deal.amount_eth} ETH
-                      </td>
                       <td className="py-3.5 px-4">
-                        {getStateBadge(deal.on_chain_state)}
+                        <p className="font-semibold text-white">{display.formattedAmount}</p>
+                        <p className="text-[11px] text-slate-400">
+                          {(display.contractVersion || 'v?').toUpperCase()}
+                          {display.formattedNetSellerAmount ? ` • Net: ${display.formattedNetSellerAmount}` : ''}
+                        </p>
                       </td>
+                      <td className="py-3.5 px-4">{getStateBadge(deal.on_chain_state)}</td>
                       <td className="py-3.5 px-4">
                         <div className="space-y-0.5">
                           <div className="flex items-center gap-1 text-slate-300">
                             <Clock className="w-3 h-3 text-slate-400" />
-                            <span>{deadlineDate.toLocaleDateString()}</span>
+                            <span>{deadlineLabel}</span>
                           </div>
-                          <span
-                            className={`text-[10px] block ${
-                              isPassed ? 'text-amber-400 font-medium' : 'text-slate-400'
-                            }`}
-                          >
+                          <span className={`text-[10px] block ${isPassed ? 'text-amber-400 font-medium' : 'text-slate-400'}`}>
                             {isPassed ? 'Expired' : 'Active'}
                           </span>
                         </div>
@@ -354,7 +354,6 @@ export function SellerTransactions() {
           </div>
         )}
 
-        {/* Pagination footer */}
         {deals.length > 0 && totalPages > 1 && (
           <div className="p-4 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
             <span>
@@ -382,7 +381,6 @@ export function SellerTransactions() {
         )}
       </Card>
 
-      {/* Explorer Toggle */}
       <div className="pt-2">
         <Button
           variant="ghost"
@@ -400,7 +398,6 @@ export function SellerTransactions() {
         </div>
       )}
 
-      {/* Transaction Detail & Actions Modal */}
       <TransactionDetailModal
         open={detailModalOpen}
         onClose={() => setDetailModalOpen(false)}
