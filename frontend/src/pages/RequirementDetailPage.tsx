@@ -5,7 +5,12 @@ import { getRequirement } from '../services/requirementService';
 import { createOffer, listOffersForRequirement, acceptOffer, rejectOffer } from '../services/offerService';
 import { createOrGetConversation } from '../services/conversationService';
 import { listEscrowTokens } from '../services/escrowService';
-import { formatLocalDateInput, parseDecimalToExactBackendFloat } from '../utils/numeric';
+import {
+  formatLocalDateInput,
+  parseDateInputToLocalUnixSeconds,
+  parseDecimalToExactBackendFloat,
+} from '../utils/numeric';
+import { getTokenAvailabilityDisplay } from '../utils/tokenStatus';
 import { Card, CardTitle } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
@@ -95,8 +100,11 @@ export function RequirementDetailPage() {
           fieldName: 'Offer price',
         }
       );
-      const deadline = Math.floor(new Date(offerForm.delivery_deadline).getTime() / 1000);
-      if (!Number.isInteger(deadline) || deadline <= Math.floor(Date.now() / 1000)) {
+      const deadline = parseDateInputToLocalUnixSeconds(
+        offerForm.delivery_deadline,
+        'Delivery deadline'
+      );
+      if (deadline <= Math.floor(Date.now() / 1000)) {
         throw new Error('Delivery deadline must be in the future.');
       }
 
@@ -238,13 +246,10 @@ export function RequirementDetailPage() {
           </span>
         </div>
 
-        {tokenUnavailable && (
+        {tokenUnavailable && matchedToken && (
           <div className="mt-4 p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/30 text-amber-300 text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>
-              Asset {activeSymbol} is currently unavailable for funding on chain {matchedToken?.chain_id}
-              {matchedToken?.verification_failure_reason ? `: ${matchedToken.verification_failure_reason}` : '.'}
-            </span>
+            <span>{getTokenAvailabilityDisplay(matchedToken).blockReason}</span>
           </div>
         )}
 
@@ -322,6 +327,9 @@ export function RequirementDetailPage() {
                 colorScheme: 'dark',
               }}
             />
+            <p className="text-xs text-slate-400 mt-1">
+              Interpreted as 23:59:59 in your local timezone on the selected calendar date.
+            </p>
           </div>
           <div>
             <label className="block text-sm font-medium text-slate-300 mb-1.5">Proposal Terms *</label>

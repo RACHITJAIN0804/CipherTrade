@@ -16,6 +16,7 @@ import {
   JS_MAX_SAFE_INTEGER_BIGINT,
   computeV3FeeBreakdown,
   formatTokenUnitsExact,
+  formatUnixTimestampDisplay,
   parseExactUint256,
   parseSafeJsInt,
   parseUnixTimestamp,
@@ -1195,15 +1196,7 @@ export function formatDealDeadlineDisplay(
   mode: 'locale' | 'date' = 'locale'
 ): string {
   const exact = getExactDealDeadlineBigInt(deal);
-  if (exact === null) return 'Unavailable';
-  if (exact > 8_640_000_000_000n) {
-    return `Unix ${exact.toString()}`;
-  }
-  const d = new Date(Number(exact) * 1000);
-  if (Number.isNaN(d.getTime())) {
-    return `Unix ${exact.toString()}`;
-  }
-  return mode === 'date' ? d.toLocaleDateString() : d.toLocaleString();
+  return formatUnixTimestampDisplay(exact, mode);
 }
 
 export interface TransactionModalSyncState {

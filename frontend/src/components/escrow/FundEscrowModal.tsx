@@ -59,6 +59,7 @@ import {
   parseTokenAmountToBaseUnits,
 } from '../../utils/numeric';
 import { getNetworkDisplayName } from '../../utils/wallet';
+import { getTokenAvailabilityDisplay } from '../../utils/tokenStatus';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
@@ -927,13 +928,10 @@ export function FundEscrowModal({
               </div>
             )}
 
-            {tokenBlockedByRegistry && (
+            {tokenBlockedByRegistry && tokenInfo && (
               <div className="p-3 rounded-lg bg-red-950/40 border border-red-500/30 text-red-300 text-xs flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
-                <span>
-                  {effectiveSymbol} funding is currently disabled by the token registry
-                  {tokenInfo?.verification_failure_reason ? `: ${tokenInfo.verification_failure_reason}` : '.'}
-                </span>
+                <span>{getTokenAvailabilityDisplay(tokenInfo).blockReason}</span>
               </div>
             )}
 

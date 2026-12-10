@@ -1017,8 +1017,8 @@ async def test_tokens_endpoint_anvil_and_sepolia_isolation_and_metadata(
     assert by_sym["ETH"]["decimals"] == 18
     assert by_sym["ETH"]["is_native"] is True
     assert by_sym["ETH"]["token_type"] == "NATIVE"
-    assert by_sym["ETH"]["trust_level"] == "CONFIGURED"
-    # CONFIGURED metadata must NOT report can_fund=True before verification
+    # Cold offline verification without reachable Anvil RPC fails closed to FAILED
+    assert by_sym["ETH"]["trust_level"] == "FAILED"
     assert by_sym["ETH"]["on_chain_allowed"] is False
     assert by_sym["ETH"]["can_fund"] is False
 
@@ -1707,4 +1707,305 @@ async def test_aud_10_24_02_http_marketplace_endpoints_reject_coercion_and_prese
     )
     assert r_deal_ok.status_code == 201
     assert r_deal_ok.json()["amount_base_units"] == "1000000000000000000"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 7. AUD-10.33-01: Cold Token Registry Verification, Fail-Closed & Concurrency
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _build_mock_web3_for_chain(
+    *,
+    chain_id: int,
+    v3_address: str,
+    allowed_tokens: set[str],
+    decimals_by_token: dict[str, int] | None = None,
+    v3_bytecode: bytes = b"\x60\x80\x60\x40",
+    connected: bool = True,
+    rpc_chain_id: int | None = None,
+    on_allowlist_call: list[str] | None = None,
+):
+    decimals_map = {k.lower(): v for k, v in (decimals_by_token or {}).items()}
+    allowed_lower = {addr.lower() for addr in allowed_tokens}
+    chk_v3 = Web3.to_checksum_address(v3_address).lower()
+
+    mock_w3 = MagicMock()
+    mock_w3.is_connected.return_value = connected
+    mock_w3.eth.chain_id = rpc_chain_id if rpc_chain_id is not None else chain_id
+
+    def _get_code(addr: str):
+        if addr.lower() == chk_v3:
+            return v3_bytecode
+        return b"\x60\x80\x60\x40"
+
+    mock_w3.eth.get_code.side_effect = _get_code
+
+    def _contract(address: str, abi=None):
+        c = MagicMock()
+        if address.lower() == chk_v3:
+            def _is_token_allowed(tok: str):
+                if on_allowlist_call is not None:
+                    on_allowlist_call.append(tok)
+                call_mock = MagicMock()
+                call_mock.call.return_value = tok.lower() in allowed_lower
+                return call_mock
+
+            c.functions.isTokenAllowed.side_effect = _is_token_allowed
+        else:
+            dec = decimals_map.get(address.lower(), 6)
+            c.functions.decimals.return_value.call.return_value = dec
+            c.functions.symbol.return_value.call.return_value = "USDC" if dec == 6 else "ERC20"
+        return c
+
+    mock_w3.eth.contract.side_effect = _contract
+    return mock_w3
+
+
+@pytest.mark.asyncio
+async def test_cold_tokens_endpoint_verifies_on_first_request_and_restart(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """First GET /tokens after cold startup or simulated restart returns VERIFIED & fundable tokens."""
+    settings = _verified_registry_settings(chain_id=CHAIN_ID_ANVIL)
+    mock_w3 = _build_mock_web3_for_chain(
+        chain_id=CHAIN_ID_ANVIL,
+        v3_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        allowed_tokens={ETH_SENTINEL_ADDRESS, ANVIL_USDC, ANVIL_USDT},
+        decimals_by_token={ANVIL_USDC: 6, ANVIL_USDT: 6},
+    )
+    monkeypatch.setattr("app.services.escrow_service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.core.token_registry.get_web3", lambda *a, **kw: mock_w3)
+
+    user_token, _ = await _register_and_login(
+        client,
+        db_session,
+        email=f"cold_tok_{uuid.uuid4().hex[:6]}@test.com",
+        role=UserRole.BUYER,
+    )
+
+    # First cold registry instance (initial startup)
+    reg1 = TokenRegistry(settings=settings)
+    assert reg1.get_token(CHAIN_ID_ANVIL, "ETH").trust_level == TrustLevel.CONFIGURED
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg1)
+
+    resp1 = await client.get(
+        "/api/v1/escrow/tokens",
+        headers={"Authorization": f"Bearer {user_token}"},
+    )
+    assert resp1.status_code == 200
+    by_sym1 = {t["symbol"]: t for t in resp1.json()["tokens"]}
+    for sym in ("ETH", "USDC", "USDT"):
+        assert by_sym1[sym]["trust_level"] == "VERIFIED"
+        assert by_sym1[sym]["on_chain_allowed"] is True
+        assert by_sym1[sym]["can_fund"] is True
+
+    # Simulated backend restart (brand-new TokenRegistry instance in CONFIGURED state)
+    reg2 = TokenRegistry(settings=settings)
+    assert reg2.get_token(CHAIN_ID_ANVIL, "USDC").trust_level == TrustLevel.CONFIGURED
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg2)
+
+    resp2 = await client.get(
+        "/api/v1/escrow/tokens",
+        headers={"Authorization": f"Bearer {user_token}"},
+    )
+    assert resp2.status_code == 200
+    by_sym2 = {t["symbol"]: t for t in resp2.json()["tokens"]}
+    for sym in ("ETH", "USDC", "USDT"):
+        assert by_sym2[sym]["trust_level"] == "VERIFIED"
+        assert by_sym2[sym]["on_chain_allowed"] is True
+        assert by_sym2[sym]["can_fund"] is True
+
+
+@pytest.mark.asyncio
+async def test_cold_tokens_endpoint_rpc_failures_and_missing_v3_config(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Cold verification fails closed on RPC disconnect, missing Sepolia RPC, missing/wrong V3 address, or delisted token."""
+    user_token, _ = await _register_and_login(
+        client,
+        db_session,
+        email=f"cold_fail_{uuid.uuid4().hex[:6]}@test.com",
+        role=UserRole.BUYER,
+    )
+
+    # 1. Failed RPC connection -> HTTP 200 with FAILED & can_fund=False
+    settings = _verified_registry_settings(chain_id=CHAIN_ID_ANVIL)
+    disconnected_w3 = _build_mock_web3_for_chain(
+        chain_id=CHAIN_ID_ANVIL,
+        v3_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        allowed_tokens=set(),
+        connected=False,
+    )
+    reg_rpc_fail = TokenRegistry(settings=settings)
+    monkeypatch.setattr("app.services.escrow_service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg_rpc_fail)
+    monkeypatch.setattr("app.core.token_registry.get_web3", lambda *a, **kw: disconnected_w3)
+
+    r_disc = await client.get("/api/v1/escrow/tokens", headers={"Authorization": f"Bearer {user_token}"})
+    assert r_disc.status_code == 200
+    for tok in r_disc.json()["tokens"]:
+        assert tok["trust_level"] == "FAILED"
+        assert tok["on_chain_allowed"] is False
+        assert tok["can_fund"] is False
+
+    # 2. Missing Sepolia RPC URL -> fails closed cleanly (no HTTP 400 crash)
+    no_sep_rpc_settings = Settings(
+        chain_id=CHAIN_ID_SEPOLIA,
+        sepolia_web3_rpc_url=None,
+        sepolia_escrow_v3_contract_address=SEPOLIA_V3,
+        sepolia_usdc_contract_address=SEPOLIA_USDC_OFFICIAL,
+        sepolia_usdt_contract_address=SEPOLIA_USDT,
+        sepolia_treasury_address=SEPOLIA_TREASURY,
+    )
+    reg_no_sep_rpc = TokenRegistry(settings=no_sep_rpc_settings)
+    monkeypatch.setattr("app.services.escrow_service.get_settings", lambda: no_sep_rpc_settings)
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg_no_sep_rpc)
+    r_no_rpc = await client.get("/api/v1/escrow/tokens?chain_id=11155111", headers={"Authorization": f"Bearer {user_token}"})
+    assert r_no_rpc.status_code == 200
+    for tok in reg_no_sep_rpc.get_all_tokens(CHAIN_ID_SEPOLIA):
+        assert tok.trust_level == TrustLevel.FAILED
+        assert tok.can_fund() is False
+
+    # 3. Missing V3 contract configuration -> Sepolia returns 503; Anvil stays unconfigured & non-fundable
+    missing_sep_v3 = Settings(
+        chain_id=CHAIN_ID_ANVIL,
+        escrow_v3_contract_address=None,
+        anvil_escrow_v3_contract_address=None,
+        sepolia_escrow_v3_contract_address=None,
+        sepolia_web3_rpc_url="https://sepolia.example/rpc",
+        sepolia_usdc_contract_address=SEPOLIA_USDC_OFFICIAL,
+        sepolia_usdt_contract_address=SEPOLIA_USDT,
+        sepolia_treasury_address=SEPOLIA_TREASURY,
+    )
+    reg_missing_v3 = TokenRegistry(settings=missing_sep_v3)
+    monkeypatch.setattr("app.services.escrow_service.get_settings", lambda: missing_sep_v3)
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg_missing_v3)
+
+    r_sep_503 = await client.get("/api/v1/escrow/tokens?chain_id=11155111", headers={"Authorization": f"Bearer {user_token}"})
+    assert r_sep_503.status_code == 503
+
+    r_anv_unconf = await client.get("/api/v1/escrow/tokens?chain_id=31337", headers={"Authorization": f"Bearer {user_token}"})
+    assert r_anv_unconf.status_code == 200
+    assert r_anv_unconf.json()["v3_contract_address"] is None
+    assert all(t["can_fund"] is False and t["on_chain_allowed"] is False for t in r_anv_unconf.json()["tokens"])
+
+    # 4. Incorrect V3 contract address (empty bytecode) -> FAILED & non-fundable
+    monkeypatch.setattr("app.services.escrow_service.get_settings", lambda: settings)
+    bad_code_w3 = _build_mock_web3_for_chain(
+        chain_id=CHAIN_ID_ANVIL,
+        v3_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        allowed_tokens={ETH_SENTINEL_ADDRESS, ANVIL_USDC, ANVIL_USDT},
+        v3_bytecode=b"",
+    )
+    reg_bad_v3 = TokenRegistry(settings=settings)
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg_bad_v3)
+    monkeypatch.setattr("app.core.token_registry.get_web3", lambda *a, **kw: bad_code_w3)
+
+    r_bad_v3 = await client.get("/api/v1/escrow/tokens?chain_id=31337", headers={"Authorization": f"Bearer {user_token}"})
+    assert r_bad_v3.status_code == 200
+    assert all(t["trust_level"] == "FAILED" and t["can_fund"] is False for t in r_bad_v3.json()["tokens"])
+
+    # 5. Token omitted from on-chain allowlist (USDC excluded) -> USDC FAILED, ETH & USDT VERIFIED
+    partial_w3 = _build_mock_web3_for_chain(
+        chain_id=CHAIN_ID_ANVIL,
+        v3_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        allowed_tokens={ETH_SENTINEL_ADDRESS, ANVIL_USDT},
+        decimals_by_token={ANVIL_USDC: 6, ANVIL_USDT: 6},
+    )
+    reg_partial = TokenRegistry(settings=settings)
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg_partial)
+    monkeypatch.setattr("app.core.token_registry.get_web3", lambda *a, **kw: partial_w3)
+
+    r_partial = await client.get("/api/v1/escrow/tokens?chain_id=31337", headers={"Authorization": f"Bearer {user_token}"})
+    assert r_partial.status_code == 200
+    by_sym = {t["symbol"]: t for t in r_partial.json()["tokens"]}
+    assert by_sym["ETH"]["can_fund"] is True and by_sym["ETH"]["trust_level"] == "VERIFIED"
+    assert by_sym["USDT"]["can_fund"] is True and by_sym["USDT"]["trust_level"] == "VERIFIED"
+    assert by_sym["USDC"]["can_fund"] is False
+    assert by_sym["USDC"]["on_chain_allowed"] is False
+    assert by_sym["USDC"]["trust_level"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_cold_tokens_single_flight_concurrency_ttl_expiry_and_chain_isolation(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Concurrent cold requests deduplicate RPC checks, TTL expiration refreshes state, and chains stay isolated."""
+    import concurrent.futures
+    import threading
+
+    settings = _verified_registry_settings(chain_id=CHAIN_ID_ANVIL)
+    allowlist_calls: list[str] = []
+    mock_anvil_w3 = _build_mock_web3_for_chain(
+        chain_id=CHAIN_ID_ANVIL,
+        v3_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        allowed_tokens={ETH_SENTINEL_ADDRESS, ANVIL_USDC, ANVIL_USDT},
+        decimals_by_token={ANVIL_USDC: 6, ANVIL_USDT: 6},
+        on_allowlist_call=allowlist_calls,
+    )
+    reg = TokenRegistry(settings=settings)
+
+    barrier = threading.Barrier(4)
+
+    def _worker():
+        barrier.wait(timeout=5)
+        return reg.verify_chain_tokens_if_needed(
+            CHAIN_ID_ANVIL,
+            w3=mock_anvil_w3,
+            v3_escrow_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: _worker(), range(4)))
+
+    assert len(results) == 4
+    # Single-flight lock ensures allowlist checks run ONCE per token (3 calls total), not 4 * 3 = 12.
+    assert len(allowlist_calls) == 3
+    # Chain 11155111 must remain untouched (CONFIGURED) when verifying 31337.
+    assert reg.get_token(CHAIN_ID_SEPOLIA, "ETH").trust_level == TrustLevel.CONFIGURED
+
+    # Cache expiration & refresh: TTL=0 triggers re-verification on next API call
+    ttl_zero_settings = settings.model_copy(update={"token_verification_ttl_seconds": 0})
+    reg.settings = ttl_zero_settings
+    allowlist_calls.clear()
+    monkeypatch.setattr("app.services.escrow_service.get_settings", lambda: ttl_zero_settings)
+    monkeypatch.setattr("app.services.escrow_service.get_token_registry", lambda: reg)
+    monkeypatch.setattr("app.core.token_registry.get_web3", lambda *a, **kw: mock_anvil_w3)
+
+    user_token, _ = await _register_and_login(
+        client,
+        db_session,
+        email=f"cold_ttl_{uuid.uuid4().hex[:6]}@test.com",
+        role=UserRole.SELLER,
+    )
+    resp = await client.get(
+        "/api/v1/escrow/tokens?chain_id=31337",
+        headers={"Authorization": f"Bearer {user_token}"},
+    )
+    assert resp.status_code == 200
+    # Wait: with TTL=0, GET re-verified all 3 tokens and returned them (and ETH/USDC/USDT ran 3 allowlist checks).
+    assert len(allowlist_calls) == 3
+    # Transient failure recovery after cooldown
+    reg_recover = TokenRegistry(settings=settings)
+    dead_w3 = _build_mock_web3_for_chain(
+        chain_id=CHAIN_ID_ANVIL,
+        v3_address=ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        allowed_tokens=set(),
+        connected=False,
+    )
+    reg_recover.verify_chain_tokens_if_needed(CHAIN_ID_ANVIL, w3=dead_w3)
+    assert reg_recover.get_token(CHAIN_ID_ANVIL, "ETH").trust_level == TrustLevel.FAILED
+    reg_recover.verify_chain_tokens_if_needed(
+        CHAIN_ID_ANVIL,
+        w3=mock_anvil_w3,
+        failure_retry_seconds=0.0,
+    )
+    assert reg_recover.get_token(CHAIN_ID_ANVIL, "ETH").trust_level == TrustLevel.VERIFIED
+    assert reg_recover.get_token(CHAIN_ID_ANVIL, "ETH").can_fund() is True
 

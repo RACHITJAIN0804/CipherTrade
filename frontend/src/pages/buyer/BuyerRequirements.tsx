@@ -4,6 +4,7 @@ import { useAuth } from '../../context/AuthContext';
 import { createRequirement, listBuyerRequirements } from '../../services/requirementService';
 import { listEscrowTokens } from '../../services/escrowService';
 import { parseDecimalToExactBackendFloat } from '../../utils/numeric';
+import { getTokenAvailabilityDisplay } from '../../utils/tokenStatus';
 import { RequirementCard } from '../../components/RequirementCard';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -92,9 +93,7 @@ export function BuyerRequirements() {
     setFormError(null);
 
     if (selectedToken && (!selectedToken.is_enabled || !selectedToken.can_fund)) {
-      setFormError(
-        `Token ${selectedToken.symbol} is currently disabled or unavailable for funding on chain ${selectedToken.chain_id}.`
-      );
+      setFormError(getTokenAvailabilityDisplay(selectedToken).blockReason);
       return;
     }
 
@@ -201,7 +200,9 @@ export function BuyerRequirements() {
           <p className="text-xs text-slate-400">No tokens configured in the backend registry.</p>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            {tokens.map((tok) => (
+            {tokens.map((tok) => {
+              const availability = getTokenAvailabilityDisplay(tok);
+              return (
               <div
                 key={`${tok.chain_id}-${tok.symbol}`}
                 className={`p-3 rounded-lg border text-xs space-y-1 ${
@@ -214,17 +215,14 @@ export function BuyerRequirements() {
                   <span className="font-semibold text-white">
                     {tok.symbol} ({tok.decimals} dec)
                   </span>
-                  {tok.can_fund ? (
-                    <Badge variant="success">
+                  <Badge variant={availability.badgeVariant}>
+                    {tok.can_fund ? (
                       <CheckCircle2 className="w-3 h-3 mr-1 inline" />
-                      Fundable
-                    </Badge>
-                  ) : (
-                    <Badge variant="warning">
+                    ) : (
                       <Ban className="w-3 h-3 mr-1 inline" />
-                      Disabled
-                    </Badge>
-                  )}
+                    )}
+                    {availability.badgeLabel}
+                  </Badge>
                 </div>
                 <p className="text-[11px] text-slate-400 truncate font-mono">
                   {tok.is_native ? 'Native Asset (ETH)' : tok.token_address}
@@ -233,7 +231,8 @@ export function BuyerRequirements() {
                   <p className="text-[10px] text-amber-300">{tok.verification_failure_reason}</p>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>
@@ -319,11 +318,14 @@ export function BuyerRequirements() {
                 {tokens.length === 0 ? (
                   <option value="ETH">ETH (18 decimals)</option>
                 ) : (
-                  tokens.map((tok) => (
-                    <option key={tok.symbol} value={tok.symbol} disabled={!tok.is_enabled || !tok.can_fund}>
-                      {tok.symbol} ({tok.decimals} dec){!tok.can_fund ? ' — Unavailable' : ''}
-                    </option>
-                  ))
+                  tokens.map((tok) => {
+                    const availability = getTokenAvailabilityDisplay(tok);
+                    return (
+                      <option key={tok.symbol} value={tok.symbol} disabled={!tok.is_enabled || !tok.can_fund}>
+                        {tok.symbol} ({tok.decimals} dec){availability.optionSuffix}
+                      </option>
+                    );
+                  })
                 )}
               </select>
             </div>

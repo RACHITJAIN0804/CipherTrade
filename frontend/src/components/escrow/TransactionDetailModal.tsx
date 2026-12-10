@@ -59,6 +59,7 @@ import {
 import {
   formatTokenUnitsExact,
   formatUnixSecondsToDatetimeLocal,
+  formatUnixTimestampDisplay,
   parseDatetimeLocalToUnixSeconds,
   parseTokenAmountToBaseUnits,
   parseUnixTimestamp,
@@ -1212,7 +1213,7 @@ export function TransactionDetailModal({
                 <div className="space-y-3">
                   <div className="text-slate-300 font-mono text-[11px]">
                     Active Version: v{history.current_version} • Deadline:{' '}
-                    {new Date(history.current_deadline * 1000).toLocaleString()}
+                    {formatUnixTimestampDisplay(history.current_deadline, 'locale')}
                   </div>
 
                   {history.amendments.length === 0 ? (
@@ -1230,7 +1231,7 @@ export function TransactionDetailModal({
                               {formatTokenUnitsExact(am.amount_base_units, am.token_decimals)} {am.token_symbol}
                             </p>
                             <p className="text-[11px] text-slate-400">
-                              Deadline: {new Date(am.delivery_deadline * 1000).toLocaleString()}
+                              Deadline: {formatUnixTimestampDisplay(am.delivery_deadline, 'locale')}
                             </p>
                           </div>
                           {am.status !== 'REGISTERED' && am.status !== 'SUPERSEDED' && (
@@ -1265,9 +1266,9 @@ export function TransactionDetailModal({
                       <p className="font-semibold text-slate-300">Executed Deadline Extensions</p>
                       {history.deadline_extensions.map((ext) => (
                         <div key={ext.id} className="p-2 rounded bg-slate-950/60 border border-slate-800 text-[11px]">
-                          {new Date(ext.old_deadline * 1000).toLocaleString()} →{' '}
+                          {formatUnixTimestampDisplay(ext.old_deadline, 'locale')} →{' '}
                           <span className="text-cyan-300 font-semibold">
-                            {new Date(ext.new_deadline * 1000).toLocaleString()}
+                            {formatUnixTimestampDisplay(ext.new_deadline, 'locale')}
                           </span>
                         </div>
                       ))}

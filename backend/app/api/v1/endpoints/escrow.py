@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -78,7 +79,7 @@ async def list_escrow_tokens(
     or configured blockchain network without exposing secrets or RPC URLs.
     """
     try:
-        payload = escrow_service.get_tokens_for_chain(chain_id=chain_id)
+        payload = await run_in_threadpool(escrow_service.get_tokens_for_chain, chain_id=chain_id)
         return EscrowTokenListResponse.model_validate(payload)
     except UnsupportedChainError as exc:
         raise HTTPException(

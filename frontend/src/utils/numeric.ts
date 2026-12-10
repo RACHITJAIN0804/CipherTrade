@@ -115,6 +115,7 @@ export function parseUnixTimestamp(
 // Maximum Unix seconds representable by ECMAScript Date (+/- 8.64e15 ms)
 const JS_DATE_MAX_UNIX_SECONDS = 8_640_000_000_000n;
 const DATETIME_LOCAL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+const DATE_INPUT_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -127,6 +128,7 @@ function pad4(n: number): string {
 /**
  * Format positive integer Unix seconds into a browser-local HTML `<input type="datetime-local">` value.
  * Preserves seconds (`:SS`) when non-zero so timestamps do not lose precision on round-trip.
+ * Enforces symmetric 4-digit year bounds (`[1970, 9999]`) matching HTML `<input type="datetime-local">`.
  */
 export function formatUnixSecondsToDatetimeLocal(
   unixSeconds: number | bigint | string,
@@ -142,7 +144,13 @@ export function formatUnixSecondsToDatetimeLocal(
   if (Number.isNaN(d.getTime())) {
     throw new Error(`${fieldName} (${secBig.toString()}) produced an invalid Date.`);
   }
-  const datePart = `${pad4(d.getFullYear())}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const fullYear = d.getFullYear();
+  if (fullYear < 1970 || fullYear > 9999) {
+    throw new Error(
+      `${fieldName} year (${fullYear}) is outside HTML datetime-local 4-digit year range (1970-9999).`
+    );
+  }
+  const datePart = `${pad4(fullYear)}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
   const timePart = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
   const secs = d.getSeconds();
   return secs === 0 ? `${datePart}T${timePart}` : `${datePart}T${timePart}:${pad2(secs)}`;
@@ -151,6 +159,10 @@ export function formatUnixSecondsToDatetimeLocal(
 /**
  * Parse an HTML `<input type="datetime-local">` wall-clock string strictly in local timezone
  * and return integer Unix seconds (exact truncation policy: milliseconds are always 0 -> Math.trunc(ms / 1000)).
+ *
+ * DST limitation: HTML `datetime-local` carries no UTC offset designator. Spring-forward gaps
+ * are rejected via exact component round-trip verification; fall-back ambiguous wall-clock times
+ * follow ECMAScript `new Date(year, monthIndex, day, hour, minute, second)` offset selection.
  */
 export function parseDatetimeLocalToUnixSeconds(
   localStr: string,
@@ -202,6 +214,87 @@ export function parseDatetimeLocalToUnixSeconds(
     throw new Error(`${fieldName} exceeds JavaScript MAX_SAFE_INTEGER.`);
   }
   return unixSeconds;
+}
+
+/**
+ * Parse an HTML `<input type="date">` (`YYYY-MM-DD`) calendar value as the user's local
+ * end-of-day wall-clock instant (`23:59:59` local time), returning integer Unix seconds.
+ * Avoids `new Date("YYYY-MM-DD")` UTC-midnight shifting across negative/positive timezones
+ * and rejects impossible calendar dates (e.g. Feb 29 on non-leap years, Apr 31).
+ */
+export function parseDateInputToLocalUnixSeconds(
+  dateStr: string,
+  fieldName = 'delivery_deadline'
+): number {
+  if (typeof dateStr !== 'string') {
+    throw new Error(`${fieldName} must be a YYYY-MM-DD calendar date string.`);
+  }
+  const trimmed = dateStr.trim();
+  if (!trimmed) {
+    throw new Error(`${fieldName} is required.`);
+  }
+  const match = DATE_INPUT_RE.exec(trimmed);
+  if (!match) {
+    throw new Error(`${fieldName} must be a valid local calendar date (YYYY-MM-DD).`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    throw new Error(`${fieldName} contains out-of-range calendar components: "${trimmed}".`);
+  }
+
+  const d = new Date(year, month - 1, day, 23, 59, 59, 0);
+  if (year >= 0 && year < 100) {
+    d.setFullYear(year);
+  }
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() + 1 !== month ||
+    d.getDate() !== day ||
+    d.getHours() !== 23 ||
+    d.getMinutes() !== 59 ||
+    d.getSeconds() !== 59
+  ) {
+    throw new Error(`${fieldName} represents an invalid calendar date: "${trimmed}".`);
+  }
+
+  const unixSeconds = Math.trunc(d.getTime() / 1000);
+  parseUnixTimestamp(unixSeconds, fieldName, { allowZero: false });
+  if (unixSeconds > Number.MAX_SAFE_INTEGER) {
+    throw new Error(`${fieldName} exceeds JavaScript MAX_SAFE_INTEGER.`);
+  }
+  return unixSeconds;
+}
+
+/**
+ * Format an exact Unix timestamp without throwing or returning "Invalid Date".
+ * - null/undefined or invalid/out-of-domain inputs return 'Unavailable'.
+ * - Valid timestamps above JavaScript Date range (<= 2^63 - 1) return 'Unix <exact>'.
+ */
+export function formatUnixTimestampDisplay(
+  timestamp: number | bigint | string | null | undefined,
+  mode: 'locale' | 'date' = 'locale'
+): string {
+  if (timestamp === null || timestamp === undefined) {
+    return 'Unavailable';
+  }
+  let exact: bigint;
+  try {
+    exact = parseUnixTimestamp(timestamp, 'timestamp', { allowZero: true });
+  } catch {
+    return 'Unavailable';
+  }
+  if (exact > JS_DATE_MAX_UNIX_SECONDS) {
+    return `Unix ${exact.toString()}`;
+  }
+  const d = new Date(Number(exact) * 1000);
+  if (Number.isNaN(d.getTime())) {
+    return `Unix ${exact.toString()}`;
+  }
+  return mode === 'date' ? d.toLocaleDateString() : d.toLocaleString();
 }
 
 /**

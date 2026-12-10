@@ -1652,6 +1652,14 @@ def get_tokens_for_chain(chain_id: Optional[int] = None) -> dict:
         )
     registry.validate_chain_tokens(tokens, resolved_chain_id)
 
+    ttl_seconds = getattr(registry.settings, "token_verification_ttl_seconds", None)
+    if v3_address is not None:
+        tokens = registry.verify_chain_tokens_if_needed(
+            resolved_chain_id,
+            v3_escrow_address=v3_address,
+            ttl_seconds=ttl_seconds,
+        )
+
     serialized_tokens: list[dict[str, Any]] = []
     for meta in tokens:
         is_native = meta.token_type == TokenType.NATIVE
@@ -1684,7 +1692,7 @@ def get_tokens_for_chain(chain_id: Optional[int] = None) -> dict:
                 "operator_funding_permitted": op_permitted,
                 "on_chain_allowed": bool(meta.on_chain_allowed),
                 "is_funding_permitted": bool(meta.is_funding_permitted),
-                "can_fund": bool(meta.can_fund()),
+                "can_fund": bool(meta.can_fund(ttl_seconds=ttl_seconds)),
                 "trust_level": trust_level_str,
                 "verification_failure_reason": failure_reason,
                 "verified_at": meta.verified_at,

@@ -1,16 +1,25 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, Mail, Lock } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Logo } from '../components/Logo';
+import { getAuthenticatedLandingRoute } from '../utils/authRouting';
 
 export function LoginPage() {
-  const { login, loading, error } = useAuth();
+  const { user, login, loading, error } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPw, setShowPw] = useState(false);
   const [localError, setLocalError] = useState('');
+
+  const landingRoute = getAuthenticatedLandingRoute(user);
+
+  useEffect(() => {
+    if (landingRoute) {
+      navigate(landingRoute, { replace: true });
+    }
+  }, [landingRoute, navigate]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -18,23 +27,13 @@ export function LoginPage() {
     if (!email || !password) { setLocalError('Please fill in all fields.'); return; }
     try {
       await login(email, password);
-      // Navigate based on role - getMe is called inside login
-      // We need to get role from auth context after login
-      navigate('/buyer'); // Will be corrected by router redirect based on role
     } catch {
       // error handled by AuthContext
     }
   }
 
-  // After login, redirect to correct dashboard
-  // We'll improve by checking user role after context updates
-  const { user } = useAuth();
-  if (user) {
-    // Already logged in - navigate away
-    if (typeof window !== 'undefined') {
-      const dest = user.primary_role === 'seller' ? '/seller' : '/buyer';
-      navigate(dest, { replace: true });
-    }
+  if (landingRoute) {
+    return null;
   }
 
   const displayError = localError || error;

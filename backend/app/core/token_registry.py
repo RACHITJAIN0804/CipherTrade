@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -120,6 +121,7 @@ class TokenMetadata:
     verification_failure_reason: Optional[str] = None
     verified_at: Optional[float] = None                # Wall-clock timestamp (Unix seconds) for logging/diagnostics
     verified_at_monotonic: Optional[float] = None      # Monotonic timestamp (time.monotonic()) for TTL expiration
+    failed_at_monotonic: Optional[float] = None        # Monotonic timestamp for runtime verification failure cooldown
 
     def __post_init__(self) -> None:
         if self.operator_funding_permitted is None:
@@ -152,6 +154,7 @@ class TokenMetadata:
         verified_at: Optional[float] = None,
         verified_at_monotonic: Optional[float] = None,
         verification_failure_reason: Optional[str] = None,
+        failed_at_monotonic: Optional[float] = None,
     ) -> TokenMetadata:
         """Create a new immutable TokenMetadata with updated trust state while strictly preserving operator intent."""
         effective_failure_reason = failure_reason or verification_failure_reason
@@ -166,9 +169,13 @@ class TokenMetadata:
             else:
                 resolved_wall = verified_at if verified_at is not None else now_wall
                 resolved_mono = verified_at_monotonic if verified_at_monotonic is not None else now_mono
+            resolved_failed_mono: Optional[float] = None
         else:
             resolved_wall = None
             resolved_mono = None
+            resolved_failed_mono = (
+                failed_at_monotonic if trust_level == TrustLevel.FAILED else None
+            )
 
         return TokenMetadata(
             symbol=self.symbol,
@@ -185,6 +192,7 @@ class TokenMetadata:
             verification_failure_reason=effective_failure_reason,
             verified_at=resolved_wall,
             verified_at_monotonic=resolved_mono,
+            failed_at_monotonic=resolved_failed_mono,
         )
 
     def is_verification_expired(self, ttl_seconds: Optional[int] = None) -> bool:
@@ -260,7 +268,17 @@ class TokenRegistry:
         self._explicit_settings: bool = settings is not None
         self.settings: Settings = settings or get_settings()
         self._tokens: Dict[Tuple[int, str], TokenMetadata] = {}
+        self._locks_guard = threading.Lock()
+        self._chain_locks: Dict[int, threading.Lock] = {}
         self._load_configured_tokens()
+
+    def _get_chain_lock(self, chain_id: int) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._chain_locks.get(chain_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._chain_locks[chain_id] = lock
+            return lock
 
     @staticmethod
     def _validate_configured_erc20_address(
@@ -539,6 +557,7 @@ class TokenRegistry:
         symbol: str,
         w3: Optional[Web3] = None,
         v3_escrow_address: Optional[str] = None,
+        _rpc_hint: Optional[str] = None,
     ) -> TokenMetadata:
         """
         Execute on-chain verification for a token:
@@ -557,15 +576,16 @@ class TokenRegistry:
           and revokes is_funding_permitted (sets to False).
         """
         current_meta = self.get_token(chain_id, symbol)
-        target_rpc: Optional[str] = None
-        if w3 is not None:
-            client = w3
-        else:
-            target_rpc = resolve_rpc_url_for_chain(chain_id, self.settings)
-            default_rpc = str(getattr(self.settings, "web3_rpc_url", "") or "").strip()
-            client = get_web3() if target_rpc == default_rpc else get_web3(rpc_url=target_rpc)
+        target_rpc: Optional[str] = _rpc_hint
 
         try:
+            if w3 is not None:
+                client = w3
+            else:
+                target_rpc = resolve_rpc_url_for_chain(chain_id, self.settings)
+                default_rpc = str(getattr(self.settings, "web3_rpc_url", "") or "").strip()
+                client = get_web3() if target_rpc == default_rpc else get_web3(rpc_url=target_rpc)
+
             # Check RPC connectivity
             if not client.is_connected():
                 raise VerificationError("Web3 RPC provider is not connected")
@@ -692,6 +712,7 @@ class TokenRegistry:
                 on_chain_allowed=False,
                 verified_at=None,
                 verified_at_monotonic=None,
+                failed_at_monotonic=time.monotonic(),
             )
             self._tokens[(chain_id, current_meta.symbol)] = failed_meta
             return failed_meta
@@ -708,16 +729,93 @@ class TokenRegistry:
         If expired, unverified, or FAILED, executes a fresh verification before authorizing funding.
         Raises VerificationError if verification fails or can_fund() is False.
         """
-        meta = self.get_token(chain_id, symbol)
-        if meta.trust_level != TrustLevel.VERIFIED or meta.is_verification_expired(ttl_seconds):
-            logger.info("Token %s on chain %d verification expired or pending; executing fresh verification", symbol, chain_id)
-            meta = self.verify_token_on_chain(chain_id, symbol, w3=w3)
+        effective_ttl = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else getattr(self.settings, "token_verification_ttl_seconds", 300)
+        )
+        with self._get_chain_lock(chain_id):
+            meta = self.get_token(chain_id, symbol)
+            if meta.trust_level != TrustLevel.VERIFIED or meta.is_verification_expired(effective_ttl):
+                logger.info("Token %s on chain %d verification expired or pending; executing fresh verification", symbol, chain_id)
+                meta = self.verify_token_on_chain(chain_id, symbol, w3=w3)
 
-        if not meta.can_fund(ttl_seconds):
-            reason = meta.verification_failure_reason or "Funding not permitted by operator or verification state"
-            raise VerificationError(f"Token {symbol} on chain {chain_id} cannot fund: {reason}")
+            if not meta.can_fund(effective_ttl):
+                reason = meta.verification_failure_reason or "Funding not permitted by operator or verification state"
+                raise VerificationError(f"Token {symbol} on chain {chain_id} cannot fund: {reason}")
 
-        return meta
+            return meta
+
+    def verify_chain_tokens_if_needed(
+        self,
+        chain_id: int,
+        w3: Optional[Web3] = None,
+        v3_escrow_address: Optional[str] = None,
+        ttl_seconds: Optional[int] = None,
+        failure_retry_seconds: float = 5.0,
+    ) -> List[TokenMetadata]:
+        """
+        Single-flight lazy verification for all configured tokens on `chain_id`.
+
+        - Uses a per-chain lock so concurrent cold requests share a single verification pass.
+        - Verifies CONFIGURED tokens and VERIFIED tokens past TTL.
+        - Retries runtime FAILED tokens after `failure_retry_seconds` (preserves manually
+          injected FAILED fixtures whose `failed_at_monotonic` is None).
+        - Fails closed: verification errors transition affected tokens to FAILED (`can_fund=False`)
+          without elevating privileges or leaking RPC credentials.
+        """
+        if chain_id not in SUPPORTED_CHAIN_IDS:
+            raise UnsupportedChainError(
+                f"Unsupported chain_id: {chain_id}. Supported chains: {sorted(list(SUPPORTED_CHAIN_IDS))}"
+            )
+
+        effective_ttl = (
+            ttl_seconds
+            if ttl_seconds is not None
+            else getattr(self.settings, "token_verification_ttl_seconds", 300)
+        )
+
+        with self._get_chain_lock(chain_id):
+            now_mono = time.monotonic()
+            chain_tokens = self.get_all_tokens(chain_id)
+            to_verify: List[TokenMetadata] = []
+            for tok in chain_tokens:
+                if tok.trust_level == TrustLevel.CONFIGURED:
+                    to_verify.append(tok)
+                elif tok.trust_level == TrustLevel.VERIFIED and tok.is_verification_expired(effective_ttl):
+                    to_verify.append(tok)
+                elif (
+                    tok.trust_level == TrustLevel.FAILED
+                    and tok.failed_at_monotonic is not None
+                    and (now_mono - tok.failed_at_monotonic) >= failure_retry_seconds
+                ):
+                    to_verify.append(tok)
+
+            if not to_verify:
+                return chain_tokens
+
+            shared_client: Optional[Web3] = w3
+            target_rpc: Optional[str] = None
+            if shared_client is None:
+                try:
+                    target_rpc = resolve_rpc_url_for_chain(chain_id, self.settings)
+                    default_rpc = str(getattr(self.settings, "web3_rpc_url", "") or "").strip()
+                    shared_client = get_web3() if target_rpc == default_rpc else get_web3(rpc_url=target_rpc)
+                except Exception:
+                    # Defer exception handling to verify_token_on_chain so every token
+                    # records a scrubbed FAILED trust state with failed_at_monotonic set.
+                    shared_client = None
+
+            for tok in to_verify:
+                self.verify_token_on_chain(
+                    chain_id,
+                    tok.symbol,
+                    w3=shared_client,
+                    v3_escrow_address=v3_escrow_address,
+                    _rpc_hint=target_rpc,
+                )
+
+            return self.get_all_tokens(chain_id)
 
     def verify_all_configured_tokens(
         self,
@@ -729,11 +827,12 @@ class TokenRegistry:
         Returns a mapping of symbol -> TokenMetadata.
         Failed tokens are kept in FAILED state with is_funding_permitted=False.
         """
-        results = {}
-        for token in self.get_all_tokens(chain_id):
-            verified = self.verify_token_on_chain(chain_id, token.symbol, w3=w3)
-            results[token.symbol] = verified
-        return results
+        with self._get_chain_lock(chain_id):
+            results = {}
+            for token in self.get_all_tokens(chain_id):
+                verified = self.verify_token_on_chain(chain_id, token.symbol, w3=w3)
+                results[token.symbol] = verified
+            return results
 
     def refresh_registry(self) -> None:
         """
@@ -741,12 +840,16 @@ class TokenRegistry:
         and V3 treasury/fee parity cache.
         Used after allowlist changes, settings cache clears, or contract redeployments.
         """
-        if not self._explicit_settings:
-            self.settings = get_settings()
+        from contextlib import ExitStack
         from app.core.blockchain import clear_v3_parity_cache
 
-        clear_v3_parity_cache()
-        self._load_configured_tokens()
+        with ExitStack() as stack:
+            for cid in sorted(SUPPORTED_CHAIN_IDS):
+                stack.enter_context(self._get_chain_lock(cid))
+            if not self._explicit_settings:
+                self.settings = get_settings()
+            clear_v3_parity_cache()
+            self._load_configured_tokens()
 
     @staticmethod
     def get_settlement_token_info(

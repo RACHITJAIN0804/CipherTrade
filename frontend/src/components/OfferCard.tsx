@@ -2,7 +2,7 @@ import { Card } from './ui/Card';
 import { Badge } from './ui/Badge';
 import { Button } from './ui/Button';
 import { Clock, Coins, FileSignature, ShieldCheck } from 'lucide-react';
-import { formatTokenUnitsExact } from '../utils/numeric';
+import { formatTokenUnitsExact, formatUnixTimestampDisplay } from '../utils/numeric';
 import type { Offer } from '../types';
 
 type OfferBadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'info' | 'electric';
@@ -44,7 +44,7 @@ export function OfferCard({
     o.price_base_units !== null && o.price_base_units !== undefined
       ? formatTokenUnitsExact(o.price_base_units, decimals)
       : String(o.price_eth);
-  const deadline = new Date(o.delivery_deadline * 1000).toLocaleDateString();
+  const deadline = formatUnixTimestampDisplay(o.delivery_deadline, 'date');
 
   return (
     <Card className="flex flex-col gap-3">

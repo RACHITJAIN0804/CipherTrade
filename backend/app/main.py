@@ -7,10 +7,12 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings, validate_production_settings
 from app.core.blockchain import scrub_rpc_secrets
+from app.core.token_registry import get_token_registry
 from app.routers import health
 from app.api.v1.router import api_router
 
@@ -57,6 +59,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     _enforce_startup_security()
     settings = get_settings()
     logger.info("CipherTrade API starting — environment=%s", settings.normalized_environment)
+    # Best-effort startup token-registry warm-up for active chain (non-fatal if offline/unconfigured).
+    try:
+        registry = get_token_registry()
+        v3_addr = None
+        try:
+            v3_addr = registry.get_v3_contract_address(settings.chain_id)
+        except Exception:
+            v3_addr = None
+        if v3_addr is not None:
+            await run_in_threadpool(
+                registry.verify_chain_tokens_if_needed,
+                settings.chain_id,
+                v3_escrow_address=v3_addr,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Startup token-registry warm-up deferred (chain_id=%s): %s",
+            settings.chain_id,
+            scrub_rpc_secrets(str(exc)),
+        )
     yield
     logger.info("CipherTrade API shutting down")
 
