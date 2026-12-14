@@ -142,6 +142,15 @@ def resolve_contract_version(
     return "v1"
 
 
+def _resolve_offer_draft_chain_id(offer: Offer, settings: Any) -> int:
+    """Resolve and validate the target chain_id for a newly created deal from Offer or Settings."""
+    raw_offer_cid = getattr(offer, "chain_id", None)
+    chain_id = int(raw_offer_cid if raw_offer_cid is not None else settings.chain_id)
+    if chain_id not in SUPPORTED_CHAIN_IDS:
+        raise UnsupportedChainError(f"Unsupported deal chain_id: {chain_id}")
+    return chain_id
+
+
 def _resolve_deal_chain_id(deal: EscrowDeal, settings: Any, offer: Optional[Offer] = None) -> int:
     """
     Determine the authoritative chain_id for a persisted EscrowDeal.
@@ -493,7 +502,7 @@ async def get_or_create_draft_deal(
 
     settings = get_settings()
     currency = (offer.currency or getattr(offer, "token_symbol", None) or "ETH").strip().upper()
-    chain_id = getattr(offer, "chain_id", None) or settings.chain_id
+    chain_id = _resolve_offer_draft_chain_id(offer, settings)
 
     contract_version = resolve_contract_version(
         currency=currency,
@@ -600,6 +609,7 @@ async def get_or_create_draft_deal(
             offer_id=offer.id,
             buyer_id=buyer.id,
             seller_id=seller.id,
+            chain_id=chain_id,
             amount_eth=authoritative_amount,
             deadline_ts=authoritative_deadline,
             agreement_hash=authoritative_hash,
@@ -707,7 +717,7 @@ async def create_escrow_deal_record(
 
     settings = get_settings()
     currency = (offer.currency or getattr(offer, "token_symbol", None) or "ETH").strip().upper()
-    chain_id = getattr(offer, "chain_id", None) or settings.chain_id
+    chain_id = _resolve_offer_draft_chain_id(offer, settings)
 
     contract_version = resolve_contract_version(
         currency=currency,
@@ -848,6 +858,7 @@ async def create_escrow_deal_record(
             offer_id=data.offer_id,
             buyer_id=buyer_id,
             seller_id=seller_id,
+            chain_id=chain_id,
             amount_eth=authoritative_amount,
             deadline_ts=authoritative_deadline,
             agreement_hash=canonical_hash,
