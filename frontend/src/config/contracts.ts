@@ -106,6 +106,9 @@ export function validateAbiArray(abi: unknown, versionLabel: string): void {
 // ─── Legacy V1 / Shared Exports (Preserved for V1/V2 backward compatibility) ─
 /** Deployed V1 contract address (DO NOT change — legacy Anvil deals still use this). */
 export const ESCROW_CONTRACT_ADDRESS = '0x5FbDB2315678afecb367f032d93F642f64180aa3' as const;
+export const ANVIL_DEFAULT_V1_CONTRACT_ADDRESS = ESCROW_CONTRACT_ADDRESS;
+export const ANVIL_DEFAULT_V2_CONTRACT_ADDRESS = '0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512' as const;
+export const ANVIL_DEFAULT_V3_CONTRACT_ADDRESS = '0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0' as const;
 export const ESCROW_ABI = CipherTradeEscrowABI;
 
 export const ESCROW_V2_CONTRACT_ADDRESS = getEnvValue('VITE_ESCROW_V2_CONTRACT_ADDRESS');
@@ -204,6 +207,71 @@ export function getChainMetadata(chainId: number, envOverride?: EnvSource): Chai
 }
 
 /**
+ * Collect lowercase normalized Anvil default and explicitly configured Anvil contract
+ * addresses so Sepolia (11155111) never reuses or collides with local Anvil deployments.
+ */
+function getForbiddenAnvilAddressesForSepolia(
+  defaultChainId: number,
+  envOverride?: EnvSource
+): Set<string> {
+  const forbidden = new Set<string>([
+    ANVIL_DEFAULT_V1_CONTRACT_ADDRESS.toLowerCase(),
+    ANVIL_DEFAULT_V2_CONTRACT_ADDRESS.toLowerCase(),
+    ANVIL_DEFAULT_V3_CONTRACT_ADDRESS.toLowerCase(),
+  ]);
+
+  const anvilCandidates = [
+    getEnvValue('VITE_ESCROW_CONTRACT_ADDRESS', envOverride),
+    getEnvValue('VITE_ANVIL_ESCROW_V2_CONTRACT_ADDRESS', envOverride),
+    getEnvValue('VITE_ANVIL_ESCROW_V3_CONTRACT_ADDRESS', envOverride),
+  ];
+  if (defaultChainId === CHAIN_ID_ANVIL) {
+    anvilCandidates.push(
+      getEnvValue('VITE_ESCROW_V2_CONTRACT_ADDRESS', envOverride),
+      getEnvValue('VITE_ESCROW_V3_CONTRACT_ADDRESS', envOverride)
+    );
+  }
+
+  for (const candidate of anvilCandidates) {
+    if (isValidNonZeroAddress(candidate)) {
+      forbidden.add(getAddress(candidate).toLowerCase());
+    }
+  }
+  return forbidden;
+}
+
+/**
+ * Validate a non-empty Sepolia contract address with case-insensitive checksum
+ * normalization and strict rejection of zero, malformed, and local Anvil addresses.
+ */
+function validateSepoliaContractAddress(
+  rawAddress: string,
+  version: EscrowContractVersionKey,
+  defaultChainId: number,
+  envOverride?: EnvSource
+): string {
+  const trimmed = rawAddress.trim();
+  if (!isAddress(trimmed.toLowerCase())) {
+    throw new Error(
+      `Invalid Sepolia CipherTradeEscrow${version.toUpperCase()} contract address "${trimmed}".`
+    );
+  }
+  const checksummed = getAddress(trimmed.toLowerCase());
+  if (checksummed.toLowerCase() === ZERO_ADDRESS.toLowerCase()) {
+    throw new Error(
+      `Sepolia CipherTradeEscrow${version.toUpperCase()} contract address cannot be the zero address.`
+    );
+  }
+  const forbiddenAnvil = getForbiddenAnvilAddressesForSepolia(defaultChainId, envOverride);
+  if (forbiddenAnvil.has(checksummed.toLowerCase())) {
+    throw new Error(
+      `Sepolia CipherTradeEscrow${version.toUpperCase()} address cannot reference a known or configured local Anvil deployment address (${checksummed}).`
+    );
+  }
+  return checksummed;
+}
+
+/**
  * Resolve configured contract address for a given version and EIP-155 chain ID.
  * Never falls back from V3 -> V2 -> V1 and never leaks Anvil addresses onto Sepolia.
  */
@@ -249,19 +317,19 @@ export function resolveConfiguredContractAddress(
   if (chainId === CHAIN_ID_SEPOLIA) {
     if (version === 'v1') {
       const sepV1 = getEnvValue('VITE_SEPOLIA_ESCROW_CONTRACT_ADDRESS', envOverride);
-      return isValidNonZeroAddress(sepV1) ? getAddress(sepV1) : '';
+      return sepV1 ? validateSepoliaContractAddress(sepV1, 'v1', defaultChainId, envOverride) : '';
     }
     if (version === 'v2') {
       const sepV2 =
         getEnvValue('VITE_SEPOLIA_ESCROW_V2_CONTRACT_ADDRESS', envOverride) ||
         (defaultChainId === CHAIN_ID_SEPOLIA ? getEnvValue('VITE_ESCROW_V2_CONTRACT_ADDRESS', envOverride) : '');
-      return isValidNonZeroAddress(sepV2) ? getAddress(sepV2) : '';
+      return sepV2 ? validateSepoliaContractAddress(sepV2, 'v2', defaultChainId, envOverride) : '';
     }
     if (version === 'v3') {
       const sepV3 =
         getEnvValue('VITE_SEPOLIA_ESCROW_V3_CONTRACT_ADDRESS', envOverride) ||
         (defaultChainId === CHAIN_ID_SEPOLIA ? getEnvValue('VITE_ESCROW_V3_CONTRACT_ADDRESS', envOverride) : '');
-      return isValidNonZeroAddress(sepV3) ? getAddress(sepV3) : '';
+      return sepV3 ? validateSepoliaContractAddress(sepV3, 'v3', defaultChainId, envOverride) : '';
     }
   }
 
@@ -484,6 +552,11 @@ export function validateEscrowEnvironment(
   const isProduction = isProductionEnv(envOverride);
   const defaultChainId = getConfiguredDefaultChainId(envOverride);
   getSupportedChainIds(envOverride);
+
+  // Always validate any configured Sepolia addresses (even when Anvil is active) against Anvil collisions
+  for (const sepVer of ['v1', 'v2', 'v3'] as const) {
+    resolveConfiguredContractAddress(sepVer, CHAIN_ID_SEPOLIA, envOverride);
+  }
 
   const configuredV3Chains: number[] = [];
   for (const cid of SUPPORTED_CHAIN_IDS) {

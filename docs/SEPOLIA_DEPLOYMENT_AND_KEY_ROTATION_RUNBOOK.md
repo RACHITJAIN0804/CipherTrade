@@ -15,17 +15,18 @@
 2. **Network & Chain ID**
    - Target chain ID MUST be `11155111` (Sepolia). Local Anvil defaults (`31337`, `127.0.0.1`, `localhost`, `0.0.0.0`, `::1`, and Anvil accounts/addresses) are strictly rejected for Sepolia runtime operation.
 3. **Token Addresses (Sepolia)**
-   - **USDC (`USDC_TOKEN` / `SEPOLIA_USDC_CONTRACT_ADDRESS`):** Official Circle Sepolia USDC (`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`, 6 decimals). Must have deployed bytecode on-chain and report `decimals() == 6`.
-   - **USDT (`DEPLOY_MOCK_USDT` or `USDT_TOKEN` / `SEPOLIA_USDT_CONTRACT_ADDRESS`):** Project-controlled `MockUSDT` (6 decimals, void-return ERC-20 semantics, owner-only `mint()`). Choose **either** `DEPLOY_MOCK_USDT=true` **or** an existing `USDT_TOKEN` address (`DeployV3.s.sol` rejects setting both).
+   - **USDC (`USDC_TOKEN` / `SEPOLIA_USDC_CONTRACT_ADDRESS`):** Official Circle Sepolia USDC (`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`, 6 decimals). `DeployV3.s.sol` enforces deployed bytecode AND `decimals() == 6` prior to broadcast, and networked backend startup (`staging`/`production`/`prod`) enforces `SEPOLIA_USDC_CONTRACT_ADDRESS == 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`.
+   - **USDT (`DEPLOY_MOCK_USDT` or `USDT_TOKEN` / `SEPOLIA_USDT_CONTRACT_ADDRESS`):** Project-controlled `MockUSDT` (6 decimals, void-return ERC-20 semantics, `Ownable2Step` owner-only `mint()`). Choose **either** `DEPLOY_MOCK_USDT=true` **or** an existing 6-decimal `USDT_TOKEN` address (`DeployV3.s.sol` rejects setting both).
 4. **Treasury & Fee Configuration**
    - `TREASURY` (script) and `SEPOLIA_TREASURY_ADDRESS` (backend) must be a valid non-zero checksummed Sepolia wallet/multisig — **never** Anvil account #4 (`0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65`).
    - `PLATFORM_FEE_BPS` must satisfy `0 <= PLATFORM_FEE_BPS <= 500` (contract `MAX_FEE_BPS = 500`, default `250` = 2.50%) and must match on-chain `V3.feeBps()`.
    - Keep `SEPOLIA_PARITY_CACHE_TTL_SECONDS=0` so backend performs live on-chain `V3.treasury()` and `V3.feeBps()` parity checks before deal/consent creation.
-5. **Deployment Signer, Arbitrator, & Ownership**
+5. **Deployment Signer, Arbitrator, & Ownership Separation**
    - `INITIAL_OWNER` must be non-zero and **must equal the broadcasting deployer address** (`DeployV3.s.sol` reverts `DeployerMustEqualInitialOwner` otherwise).
    - `FOUNDRY_DEFAULT_SENDER` (`0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38`) is blocked off Anvil when `PRIVATE_KEY` is omitted (`DefaultSenderNotAllowed`). Use a Foundry keystore (`--account`), hardware wallet, or an isolated process-scoped `PRIVATE_KEY`.
    - `ARBITRATOR` must be a dedicated non-zero address (immutable once `CipherTradeEscrowV3` is deployed).
-   - `NEW_OWNER` (optional) initiates `Ownable2Step` handoff to a cold/multisig owner; requires `NEW_OWNER != 0` and `NEW_OWNER != INITIAL_OWNER`.
+   - `INITIAL_OWNER`, `ARBITRATOR`, `TREASURY`, and optional `NEW_OWNER` must all be **pairwise distinct** (`DeployV3.s.sol` reverts `DuplicatePrivilegedRole` / `InvalidNewOwner` otherwise).
+   - `NEW_OWNER` (optional) initiates `Ownable2Step` handoff to a cold/multisig owner on both `CipherTradeEscrowV3` and newly deployed `MockUSDT` (when `DEPLOY_MOCK_USDT=true`).
 
 ---
 
@@ -51,7 +52,7 @@ Variables correspond directly to `backend/.env.example`, `backend/app/config.py`
 | `CHAIN_ID` | `11155111` (Sepolia). Local Anvil `31337` is rejected in `staging`/`production`/`prod`. |
 | `SEPOLIA_WEB3_RPC_URL` | Non-empty `https://` Sepolia RPC URL without template placeholders; credentials are redacted automatically in HTTP responses and startup logs. |
 | `SEPOLIA_ESCROW_V3_CONTRACT_ADDRESS` | Non-zero deployed Sepolia V3 address populated after verified `DeployV3.s.sol` run; rejects Anvil V1/V2/V3 defaults (`0x5FbDB...`, `0xe7f17...`, `0x9fE467...`) and any configured `ANVIL_*` deployment collision. |
-| `SEPOLIA_USDC_CONTRACT_ADDRESS` | Non-zero verified Sepolia USDC address (e.g. `0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`). |
+| `SEPOLIA_USDC_CONTRACT_ADDRESS` | Must equal official Circle Sepolia USDC (`0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238`, case-insensitive checksum-safe). |
 | `SEPOLIA_TREASURY_ADDRESS` | Non-zero, non-Anvil treasury address matching on-chain `V3.treasury()` (or matching explicit non-Anvil `TREASURY_ADDRESS`). Never Anvil account #4 (`0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65`). |
 | `PLATFORM_FEE_BPS` | Integer `0..500` (`250` default) matching on-chain `V3.feeBps()`. |
 | `ESCROW_CONTRACT_ABI_PATH` / `ESCROW_V3_CONTRACT_ABI_PATH` | Strictly resolved (no unrelated fallback substitution) and validated against compiled **V1** and **V3** function/event signatures. *(Runtime `load_contract_abi()`, `load_v2_contract_abi()`, and `load_v3_contract_abi()` enforce V1/V2/V3 contract signature identity respectively.)* |

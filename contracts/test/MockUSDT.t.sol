@@ -203,4 +203,32 @@ contract MockUSDTTest is Test {
         vm.expectRevert(stdError.arithmeticError);
         usdt.mint(bob, 1);
     }
+
+    function test_ownable2step_pending_owner_and_mint_handoff() public {
+        // Transfer initiates 2-step handoff; owner stays unchanged until accepted
+        usdt.transferOwnership(alice);
+        assertEq(usdt.owner(), owner);
+        assertEq(usdt.pendingOwner(), alice);
+
+        // Unauthorized account cannot accept pending ownership
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, bob));
+        usdt.acceptOwnership();
+
+        // Original owner retains minting until acceptance, then loses minting upon acceptance
+        usdt.mint(bob, 10 * 1e6);
+        assertEq(usdt.balanceOf(bob), 10 * 1e6);
+
+        vm.prank(alice);
+        usdt.acceptOwnership();
+        assertEq(usdt.owner(), alice);
+        assertEq(usdt.pendingOwner(), address(0));
+
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, owner));
+        usdt.mint(bob, 10 * 1e6);
+
+        vm.prank(alice);
+        usdt.mint(bob, 25 * 1e6);
+        assertEq(usdt.balanceOf(bob), 35 * 1e6);
+    }
 }

@@ -503,6 +503,7 @@ def _validate_production_blockchain_and_contracts(settings: Settings, scope: str
         CHAIN_ID_ANVIL,
         CHAIN_ID_SEPOLIA,
         ETH_SENTINEL_ADDRESS,
+        SEPOLIA_USDC_OFFICIAL,
         SUPPORTED_CHAIN_IDS,
         TokenRegistry,
     )
@@ -598,8 +599,14 @@ def _validate_production_blockchain_and_contracts(settings: Settings, scope: str
         usdc_raw = getattr(settings, "sepolia_usdc_contract_address", None)
         if usdc_raw is None or not str(usdc_raw).strip() or not Web3.is_address(str(usdc_raw).strip()):
             errors.append(f"SEPOLIA_USDC_CONTRACT_ADDRESS must be a valid non-zero contract address in {scope}.")
-        elif Web3.to_checksum_address(str(usdc_raw).strip()) == ETH_SENTINEL_ADDRESS:
-            errors.append("SEPOLIA_USDC_CONTRACT_ADDRESS cannot be the zero address.")
+        else:
+            usdc_chk = Web3.to_checksum_address(str(usdc_raw).strip())
+            if usdc_chk == ETH_SENTINEL_ADDRESS:
+                errors.append("SEPOLIA_USDC_CONTRACT_ADDRESS cannot be the zero address.")
+            elif usdc_chk != Web3.to_checksum_address(SEPOLIA_USDC_OFFICIAL):
+                errors.append(
+                    f"SEPOLIA_USDC_CONTRACT_ADDRESS must match official Circle Sepolia USDC ({SEPOLIA_USDC_OFFICIAL}) in {scope}."
+                )
 
         usdt_raw = getattr(settings, "sepolia_usdt_contract_address", None)
         if usdt_raw is not None and str(usdt_raw).strip():

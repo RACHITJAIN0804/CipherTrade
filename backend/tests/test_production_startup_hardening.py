@@ -36,7 +36,13 @@ from app.core.blockchain import (
     load_v2_contract_abi,
     load_v3_contract_abi,
 )
-from app.core.token_registry import CHAIN_ID_ANVIL, CHAIN_ID_SEPOLIA, TokenConfigurationError, TokenRegistry
+from app.core.token_registry import (
+    CHAIN_ID_ANVIL,
+    CHAIN_ID_SEPOLIA,
+    SEPOLIA_USDC_OFFICIAL,
+    TokenConfigurationError,
+    TokenRegistry,
+)
 from app.main import _lifespan, create_app
 
 
@@ -765,3 +771,47 @@ def test_aud10_17_03_staging_vs_production_diagnostic_wording(tmp_path: Path):
             assert SYNTH_RPC_SECRET not in err
             assert SYNTH_DB_SECRET not in err
             assert SYNTH_STRONG_HEX_KEY not in err
+
+
+def test_sep_41_03_official_sepolia_usdc_startup_validation():
+    """SEP-41-03: Staging/production Sepolia startup enforces official Circle Sepolia USDC address."""
+    official_checksum = Web3.to_checksum_address(SEPOLIA_USDC_OFFICIAL)
+    lowercase_official = official_checksum.lower()
+    mixed_case_official = "0x1c7d4B196Cb0C7B01d743Fbc6116a902379C7238"
+
+    # Official checksum, lowercase, and mixed-case variants accepted in staging and production
+    for env_name in ("staging", "production"):
+        for valid_addr in (official_checksum, lowercase_official, mixed_case_official):
+            cfg = Settings(
+                _env_file=None,
+                **_valid_prod_kwargs(environment=env_name, sepolia_usdc_contract_address=valid_addr),
+            )
+            assert cfg.requires_strict_startup_security is True
+
+    # Wrong non-zero USDC address rejected in Sepolia mode without leaking secrets
+    wrong_usdc = Web3.to_checksum_address("0x4444444444444444444444444444444444444444")
+    for env_name in ("staging", "production"):
+        with pytest.raises(ValidationError, match=SEPOLIA_USDC_OFFICIAL) as exc_wrong:
+            Settings(
+                _env_file=None,
+                **_valid_prod_kwargs(environment=env_name, sepolia_usdc_contract_address=wrong_usdc),
+            )
+        assert SYNTH_RPC_SECRET not in str(exc_wrong.value)
+        assert SYNTH_DB_SECRET not in str(exc_wrong.value)
+
+    # Zero, malformed, and missing SEPOLIA_USDC_CONTRACT_ADDRESS rejected in Sepolia mode
+    for bad_addr in (None, "", "   ", "not-an-address", "0x0000000000000000000000000000000000000000"):
+        with pytest.raises(ValidationError, match="SEPOLIA_USDC_CONTRACT_ADDRESS"):
+            Settings(_env_file=None, **_valid_prod_kwargs(sepolia_usdc_contract_address=bad_addr))
+
+    # Local Anvil development remains unaffected when SEPOLIA_USDC_CONTRACT_ADDRESS is omitted
+    dev_cfg = Settings(
+        _env_file=None,
+        environment="development",
+        chain_id=CHAIN_ID_ANVIL,
+        sepolia_usdc_contract_address=None,
+    )
+    assert dev_cfg.chain_id == CHAIN_ID_ANVIL
+    assert dev_cfg.sepolia_usdc_contract_address is None
+    dev_registry = TokenRegistry(settings=dev_cfg)
+    assert dev_registry.get_token(CHAIN_ID_ANVIL, "ETH").chain_id == CHAIN_ID_ANVIL

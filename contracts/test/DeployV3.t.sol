@@ -14,6 +14,16 @@ contract DeployTestUSDC is ERC20 {
     }
 }
 
+contract DeployTestUSDC18 is ERC20 {
+    constructor() ERC20("USD Coin 18", "USDC") {}
+}
+
+contract RevertingDecimalsToken {
+    function decimals() external pure returns (uint8) {
+        revert("decimals reverted");
+    }
+}
+
 contract DeployV3Test is Test {
     // Anvil #0 key/address (used strictly for local Foundry simulation tests)
     uint256 internal constant DEPLOYER_PK = 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
@@ -67,10 +77,17 @@ contract DeployV3Test is Test {
         assertEq(anvilRes.mockUsdt.symbol(), "USDT");
         assertEq(anvilRes.escrow.owner(), DEPLOYER);
         assertEq(anvilRes.escrow.pendingOwner(), COLD_OWNER);
+        assertEq(anvilRes.mockUsdtPendingOwner, COLD_OWNER);
+        assertEq(anvilRes.mockUsdt.pendingOwner(), COLD_OWNER);
 
         vm.prank(COLD_OWNER);
         anvilRes.escrow.acceptOwnership();
         assertEq(anvilRes.escrow.owner(), COLD_OWNER);
+
+        vm.prank(COLD_OWNER);
+        anvilRes.mockUsdt.acceptOwnership();
+        assertEq(anvilRes.mockUsdt.owner(), COLD_OWNER);
+        assertEq(anvilRes.mockUsdt.pendingOwner(), address(0));
 
         // 2. Sepolia dry-run simulation with Circle USDC and MockUSDT
         vm.chainId(11155111);
@@ -192,6 +209,65 @@ contract DeployV3Test is Test {
         vm.setEnv("INITIAL_OWNER", vm.toString(defaultSender));
         vm.prank(defaultSender);
         vm.expectRevert(DeployV3Script.DefaultSenderNotAllowed.selector);
+        script.run();
+
+        // 17. Wrong USDC decimals (18 != 6) and reverting decimals() revert cleanly
+        DeployTestUSDC18 usdc18 = new DeployTestUSDC18();
+        _setValidBaseEnv(address(usdc18));
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployV3Script.InvalidTokenDecimals.selector, "USDC_TOKEN", address(usdc18), 18, 6)
+        );
+        script.run();
+
+        RevertingDecimalsToken revertingToken = new RevertingDecimalsToken();
+        _setValidBaseEnv(address(revertingToken));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployV3Script.TokenDecimalsReadFailed.selector, "USDC_TOKEN", address(revertingToken)
+            )
+        );
+        script.run();
+
+        // 18. Duplicate privileged roles revert to enforce separation of duties
+        _setValidBaseEnv(CIRCLE_SEPOLIA_USDC);
+        vm.setEnv("TREASURY", vm.toString(DEPLOYER));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployV3Script.DuplicatePrivilegedRole.selector, "INITIAL_OWNER", "TREASURY", DEPLOYER
+            )
+        );
+        script.run();
+
+        _setValidBaseEnv(CIRCLE_SEPOLIA_USDC);
+        vm.setEnv("ARBITRATOR", vm.toString(DEPLOYER));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployV3Script.DuplicatePrivilegedRole.selector, "INITIAL_OWNER", "ARBITRATOR", DEPLOYER
+            )
+        );
+        script.run();
+
+        _setValidBaseEnv(CIRCLE_SEPOLIA_USDC);
+        vm.setEnv("ARBITRATOR", vm.toString(TREASURY));
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployV3Script.DuplicatePrivilegedRole.selector, "ARBITRATOR", "TREASURY", TREASURY)
+        );
+        script.run();
+
+        _setValidBaseEnv(CIRCLE_SEPOLIA_USDC);
+        vm.setEnv("NEW_OWNER", vm.toString(TREASURY));
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployV3Script.DuplicatePrivilegedRole.selector, "NEW_OWNER", "TREASURY", TREASURY)
+        );
+        script.run();
+
+        _setValidBaseEnv(CIRCLE_SEPOLIA_USDC);
+        vm.setEnv("NEW_OWNER", vm.toString(ARBITRATOR));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployV3Script.DuplicatePrivilegedRole.selector, "NEW_OWNER", "ARBITRATOR", ARBITRATOR
+            )
+        );
         script.run();
     }
 }

@@ -12,9 +12,13 @@ import {
   type JsonRpcSigner,
 } from 'ethers';
 import {
+  ANVIL_DEFAULT_V1_CONTRACT_ADDRESS,
+  ANVIL_DEFAULT_V2_CONTRACT_ADDRESS,
+  ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
   CHAIN_ID_ANVIL,
   CHAIN_ID_SEPOLIA,
   ESCROW_V3_ABI,
+  ZERO_ADDRESS,
   getConfiguredDefaultChainId,
   resolveConfiguredContractAddress,
   resolveEscrowContractConfig,
@@ -110,6 +114,79 @@ describe('Phase 6.2.2.3.10.29: Frontend V3 Escrow Integration Foundation', () =>
       });
       assert.equal(validProd.defaultChainId, CHAIN_ID_SEPOLIA);
       assert.deepEqual(validProd.configuredV3Chains, [CHAIN_ID_SEPOLIA]);
+    });
+
+    it('rejects known and configured Anvil addresses, mixed-case Anvil addresses, and invalid/zero Sepolia addresses without V1/V2 fallback', () => {
+      const mixedCaseV3 =
+        '0x9fe46736679D2d9A65F0992f2272De9f3C7fA6e0';
+      for (const anvilAddr of [
+        ANVIL_DEFAULT_V1_CONTRACT_ADDRESS,
+        ANVIL_DEFAULT_V2_CONTRACT_ADDRESS,
+        ANVIL_DEFAULT_V3_CONTRACT_ADDRESS,
+        ANVIL_DEFAULT_V3_CONTRACT_ADDRESS.toLowerCase(),
+        mixedCaseV3,
+      ]) {
+        assert.throws(
+          () =>
+            resolveEscrowContractConfig('v3', CHAIN_ID_SEPOLIA, {
+              VITE_CHAIN_ID: '11155111',
+              VITE_SEPOLIA_ESCROW_V3_CONTRACT_ADDRESS: anvilAddr,
+            }),
+          /Anvil deployment address/
+        );
+        assert.throws(
+          () =>
+            validateEscrowEnvironment({
+              PROD: true,
+              VITE_CHAIN_ID: '11155111',
+              VITE_SEPOLIA_ESCROW_V3_CONTRACT_ADDRESS: anvilAddr,
+            }),
+          /Anvil deployment address/
+        );
+      }
+
+      // Configured custom Anvil V3 address must also fail if reused on Sepolia
+      assert.throws(
+        () =>
+          validateEscrowEnvironment({
+            VITE_CHAIN_ID: '31337',
+            VITE_ANVIL_ESCROW_V3_CONTRACT_ADDRESS: V3_SEPOLIA_ADDR,
+            VITE_SEPOLIA_ESCROW_V3_CONTRACT_ADDRESS: V3_SEPOLIA_ADDR,
+          }),
+        /Anvil deployment address/
+      );
+
+      // Missing, malformed, or zero Sepolia addresses fail without falling back to V1/V2
+      for (const badAddr of ['not-an-address', ZERO_ADDRESS]) {
+        assert.throws(
+          () =>
+            resolveEscrowContractConfig('v3', CHAIN_ID_SEPOLIA, {
+              VITE_CHAIN_ID: '11155111',
+              VITE_SEPOLIA_ESCROW_CONTRACT_ADDRESS: '0x4444444444444444444444444444444444444444',
+              VITE_SEPOLIA_ESCROW_V2_CONTRACT_ADDRESS: '0x5555555555555555555555555555555555555555',
+              VITE_SEPOLIA_ESCROW_V3_CONTRACT_ADDRESS: badAddr,
+            }),
+          /Invalid Sepolia|zero address/
+        );
+      }
+      assert.throws(
+        () =>
+          resolveEscrowContractConfig('v3', CHAIN_ID_SEPOLIA, {
+            VITE_CHAIN_ID: '11155111',
+            VITE_SEPOLIA_ESCROW_CONTRACT_ADDRESS: '0x4444444444444444444444444444444444444444',
+            VITE_SEPOLIA_ESCROW_V2_CONTRACT_ADDRESS: '0x5555555555555555555555555555555555555555',
+          }),
+        /CipherTradeEscrowV3 contract address is not configured for Ethereum Sepolia/
+      );
+
+      // Wrong-chain and Anvil 31337 local development behavior preserved
+      const anvilCfg = resolveEscrowContractConfig('v3', CHAIN_ID_ANVIL, TEST_ENV);
+      assert.equal(anvilCfg.address, V3_ANVIL_ADDR);
+      assert.equal(anvilCfg.chainId, CHAIN_ID_ANVIL);
+      assert.throws(
+        () => resolveEscrowContractConfig('v3', 1, TEST_ENV),
+        /Unsupported chain ID "1"/
+      );
     });
   });
 

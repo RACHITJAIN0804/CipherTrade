@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
 /**
  * @title MockUSDT
@@ -10,9 +10,9 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
  *      - 6 decimals
  *      - void-return `transfer`, `transferFrom`, and `approve`
  *      - non-zero allowance must be reset to 0 before setting a new non-zero value
- *      - owner-restricted minting (no public/unrestricted faucet)
+ *      - two-step Ownable2Step owner-restricted minting (no public/unrestricted faucet)
  */
-contract MockUSDT is Ownable {
+contract MockUSDT is Ownable2Step {
     string public name = "Tether USD";
     string public symbol = "USDT";
     uint8 public decimals = 6;

@@ -44,6 +44,9 @@ contract DeployV3Script is Script {
     error ConflictingUsdtConfiguration();
     error InvalidNewOwner(address newOwner);
     error ZeroPrivateKey();
+    error DuplicatePrivilegedRole(string roleA, string roleB, address account);
+    error TokenDecimalsReadFailed(string label, address token);
+    error InvalidTokenDecimals(string label, address token, uint256 actual, uint256 expected);
     error PostDeployInvariantFailed(string reason);
 
     struct DeployConfig {
@@ -65,6 +68,7 @@ contract DeployV3Script is Script {
         address usdcToken;
         address usdtToken;
         address pendingOwner;
+        address mockUsdtPendingOwner;
     }
 
     function run() external returns (DeployResult memory result) {
@@ -88,12 +92,25 @@ contract DeployV3Script is Script {
         cfg.treasury = vm.envAddress("TREASURY");
         if (cfg.treasury == address(0)) revert ZeroAddress("TREASURY");
 
+        // Governance separation of duties: admin owner, immutable arbitrator, and fee treasury
+        // must be distinct addresses so fee custody and dispute arbitration are never conflated.
+        if (cfg.initialOwner == cfg.arbitrator) {
+            revert DuplicatePrivilegedRole("INITIAL_OWNER", "ARBITRATOR", cfg.initialOwner);
+        }
+        if (cfg.initialOwner == cfg.treasury) {
+            revert DuplicatePrivilegedRole("INITIAL_OWNER", "TREASURY", cfg.initialOwner);
+        }
+        if (cfg.arbitrator == cfg.treasury) {
+            revert DuplicatePrivilegedRole("ARBITRATOR", "TREASURY", cfg.arbitrator);
+        }
+
         cfg.feeBps = vm.envUint("PLATFORM_FEE_BPS");
         if (cfg.feeBps > MAX_FEE_BPS) revert InvalidFeeBps(cfg.feeBps, MAX_FEE_BPS);
 
         cfg.usdcToken = vm.envAddress("USDC_TOKEN");
         if (cfg.usdcToken == address(0)) revert ZeroAddress("USDC_TOKEN");
         if (cfg.usdcToken.code.length == 0) revert NoCodeAtAddress("USDC_TOKEN", cfg.usdcToken);
+        _verifyTokenDecimals6("USDC_TOKEN", cfg.usdcToken);
 
         cfg.deployMockUsdt = vm.envOr("DEPLOY_MOCK_USDT", false);
         bool hasUsdtTokenEnv = bytes(vm.envOr("USDT_TOKEN", string(""))).length > 0;
@@ -106,12 +123,19 @@ contract DeployV3Script is Script {
             if (cfg.configuredUsdtToken.code.length == 0) {
                 revert NoCodeAtAddress("USDT_TOKEN", cfg.configuredUsdtToken);
             }
+            _verifyTokenDecimals6("USDT_TOKEN", cfg.configuredUsdtToken);
         }
 
         if (bytes(vm.envOr("NEW_OWNER", string(""))).length > 0) {
             cfg.newOwner = vm.envAddress("NEW_OWNER");
             if (cfg.newOwner == address(0)) revert ZeroAddress("NEW_OWNER");
             if (cfg.newOwner == cfg.initialOwner) revert InvalidNewOwner(cfg.newOwner);
+            if (cfg.newOwner == cfg.arbitrator) {
+                revert DuplicatePrivilegedRole("NEW_OWNER", "ARBITRATOR", cfg.newOwner);
+            }
+            if (cfg.newOwner == cfg.treasury) {
+                revert DuplicatePrivilegedRole("NEW_OWNER", "TREASURY", cfg.newOwner);
+            }
         }
 
         cfg.hasPrivateKey = bytes(vm.envOr("PRIVATE_KEY", string(""))).length > 0;
@@ -154,6 +178,9 @@ contract DeployV3Script is Script {
 
         if (cfg.newOwner != address(0)) {
             escrow.transferOwnership(cfg.newOwner);
+            if (cfg.deployMockUsdt) {
+                mockUsdt.transferOwnership(cfg.newOwner);
+            }
         }
 
         vm.stopBroadcast();
@@ -163,13 +190,28 @@ contract DeployV3Script is Script {
             mockUsdt: mockUsdt,
             usdcToken: cfg.usdcToken,
             usdtToken: usdtToken,
-            pendingOwner: escrow.pendingOwner()
+            pendingOwner: escrow.pendingOwner(),
+            mockUsdtPendingOwner: cfg.deployMockUsdt ? mockUsdt.pendingOwner() : address(0)
         });
+    }
+
+    function _verifyTokenDecimals6(string memory label, address token) internal view {
+        (bool ok, bytes memory data) = token.staticcall(abi.encodeWithSignature("decimals()"));
+        if (!ok || data.length != 32) {
+            revert TokenDecimalsReadFailed(label, token);
+        }
+        uint256 dec = abi.decode(data, (uint256));
+        if (dec != 6) {
+            revert InvalidTokenDecimals(label, token, dec, 6);
+        }
     }
 
     function _verifyPostDeployState(DeployConfig memory cfg, DeployResult memory result) internal view {
         CipherTradeEscrowV3 escrow = result.escrow;
         if (escrow.owner() != cfg.initialOwner) revert PostDeployInvariantFailed("owner mismatch");
+        if (escrow.pendingOwner() != cfg.newOwner) revert PostDeployInvariantFailed("V3 pendingOwner mismatch");
+        if (escrow.arbitrator() != cfg.arbitrator) revert PostDeployInvariantFailed("arbitrator mismatch");
+        if (escrow.treasury() != cfg.treasury) revert PostDeployInvariantFailed("treasury mismatch");
         if (escrow.feeBps() > escrow.MAX_FEE_BPS()) revert PostDeployInvariantFailed("feeBps exceeds MAX_FEE_BPS");
         if (!escrow.isTokenAllowed(address(0))) revert PostDeployInvariantFailed("native ETH not allowlisted");
         if (!escrow.isTokenAllowed(result.usdcToken)) revert PostDeployInvariantFailed("USDC allowlist check failed");
@@ -178,6 +220,9 @@ contract DeployV3Script is Script {
             MockUSDT mockUsdt = result.mockUsdt;
             if (address(mockUsdt).code.length == 0) revert PostDeployInvariantFailed("MockUSDT has no bytecode");
             if (mockUsdt.owner() != cfg.initialOwner) revert PostDeployInvariantFailed("MockUSDT owner mismatch");
+            if (mockUsdt.pendingOwner() != cfg.newOwner) {
+                revert PostDeployInvariantFailed("MockUSDT pendingOwner mismatch");
+            }
             if (mockUsdt.decimals() != 6) revert PostDeployInvariantFailed("MockUSDT decimals must be 6");
             if (keccak256(bytes(mockUsdt.symbol())) != keccak256(bytes("USDT"))) {
                 revert PostDeployInvariantFailed("MockUSDT symbol must be USDT");
@@ -197,6 +242,7 @@ contract DeployV3Script is Script {
         console2.log("  mockUsdtContract          :", address(result.mockUsdt));
         console2.log("  owner                     :", escrow.owner());
         console2.log("  pendingOwner              :", result.pendingOwner);
+        console2.log("  mockUsdtPendingOwner      :", result.mockUsdtPendingOwner);
         console2.log("  arbitrator                :", escrow.arbitrator());
         console2.log("  treasury                  :", escrow.treasury());
         console2.log("  feeBps                    :", escrow.feeBps());
